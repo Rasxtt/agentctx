@@ -1,14 +1,18 @@
 use crate::adapters::{clean_preview, derive_display_title, truncate_text, AgentHomes};
 use crate::ir::{
-    AgentKind, RelativeFile, SessionInfo, ToolSummary, TurnRole, UniversalSession, UniversalTurn,
+    AgentKind, NativeFile, RelativeFile, SessionInfo, ToolSummary, TurnRole, UniversalSession,
+    UniversalTurn,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Default)]
@@ -445,11 +449,7 @@ pub fn write_context_into_project(
     let rules_dir = project_dir.join(".agents").join("rules");
     fs::create_dir_all(&rules_dir)?;
     let rule_path = rules_dir.join("imported-handoff.md");
-    let rule_body = format!(
-        "{}\n\nFull imported transcript: `.agents/context/session-{}.md`\n",
-        truncate_text(handoff_markdown, 18000),
-        session.session_id
-    );
+    let rule_body = build_auto_rule_markdown(session, handoff_markdown);
     fs::write(&rule_path, rule_body)?;
     written.push(rule_path);
 
@@ -466,4 +466,446 @@ pub fn write_context_into_project(
     }
 
     Ok(written)
+}
+
+fn build_auto_rule_markdown(session: &UniversalSession, handoff_markdown: &str) -> String {
+    const MAX_RULE_BYTES: usize = 19_500;
+    let header_part = truncate_text(handoff_markdown.trim(), 5_500);
+    let footer = format!(
+        "\n\n---\nFull imported transcript (if older turns are needed): `.agents/context/session-{}.md`\n",
+        session.session_id
+    );
+
+    let mut recent_blocks = Vec::new();
+    let mut used_bytes = header_part.len() + footer.len() + 64;
+
+    for turn in session.turns.iter().rev() {
+        let label = match turn.role {
+            TurnRole::User => "User",
+            TurnRole::Assistant => "Assistant",
+            TurnRole::System => continue,
+        };
+        let mut block = format!("### {label}\n{}\n", truncate_text(turn.text.trim(), 1_600));
+        if !turn.tool_summaries.is_empty() {
+            let tools: Vec<String> = turn
+                .tool_summaries
+                .iter()
+                .take(5)
+                .map(|t| format!("- `{}`: {}", t.tool_name, clean_preview(&t.summary, 100)))
+                .collect();
+            block.push_str(&format!("Tools:\n{}\n", tools.join("\n")));
+        }
+        block.push('\n');
+
+        if used_bytes + block.len() > MAX_RULE_BYTES {
+            if recent_blocks.is_empty() {
+                recent_blocks.push(truncate_text(
+                    &block,
+                    MAX_RULE_BYTES.saturating_sub(used_bytes),
+                ));
+            }
+            break;
+        }
+        used_bytes += block.len();
+        recent_blocks.push(block);
+    }
+
+    recent_blocks.reverse();
+
+    let mut out = String::new();
+    out.push_str(&header_part);
+    if !recent_blocks.is_empty() {
+        out.push_str("\n\n## Recent Conversation Turns (Auto-Loaded)\n\n");
+        for b in recent_blocks {
+            out.push_str(&b);
+        }
+    }
+    out.push_str(&footer);
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativeSummaryRow {
+    conversation_id: String,
+    title: String,
+    preview: String,
+    step_count: i64,
+    last_modified_time: String,
+    workspace_uris: String,
+    status: String,
+    source: String,
+    project_id: String,
+    agent_name: String,
+    parent_conversation_id: String,
+    nesting_depth: i64,
+    battle_id: String,
+    winning_conversation_id: String,
+    not_fully_idle: i64,
+    killed: i64,
+    last_user_input_time: String,
+    last_user_input_step_index: i64,
+    app_data_dir: String,
+    group_id: String,
+}
+
+/// Collects native Antigravity files (`brain/<id>/`, `conversations/<id>.db`/`.pb`, and `conversation_summaries` row)
+/// for lossless Antigravity -> Antigravity migration across PCs.
+pub fn collect_native_antigravity_files(
+    homes: &AgentHomes,
+    session_id: &str,
+) -> Result<Vec<NativeFile>> {
+    let mut files = Vec::new();
+
+    let brain_dir = homes.antigravity_dir.join("brain").join(session_id);
+    if brain_dir.is_dir() {
+        for entry in WalkDir::new(&brain_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&brain_dir)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.starts_with(".system_generated/tasks/") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > 25 * 1024 * 1024 {
+                    continue;
+                }
+            }
+            if let Ok(bytes) = fs::read(entry.path()) {
+                files.push(NativeFile {
+                    relative_path: format!("antigravity/brain/{session_id}/{rel}"),
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let conv_dir = homes.antigravity_dir.join("conversations");
+    let conv_db = conv_dir.join(format!("{session_id}.db"));
+    let conv_pb = conv_dir.join(format!("{session_id}.pb"));
+
+    if conv_db.is_file() {
+        let bytes = snapshot_sqlite_bytes(&conv_db)?;
+        files.push(NativeFile {
+            relative_path: format!("antigravity/conversations/{session_id}.db"),
+            bytes,
+        });
+    } else if conv_pb.is_file() {
+        files.push(NativeFile {
+            relative_path: format!("antigravity/conversations/{session_id}.pb"),
+            bytes: fs::read(&conv_pb)?,
+        });
+    }
+
+    let summary_db = homes.antigravity_dir.join("conversation_summaries.db");
+    if summary_db.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &summary_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let mut stmt = conn.prepare(
+                "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, battle_id, winning_conversation_id, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, app_data_dir, raw_summary, group_id FROM conversation_summaries WHERE conversation_id = ?1",
+            )?;
+            let row_opt = stmt
+                .query_row([session_id], |r| {
+                    let row = NativeSummaryRow {
+                        conversation_id: r.get(0)?,
+                        title: r.get(1)?,
+                        preview: r.get(2)?,
+                        step_count: r.get(3)?,
+                        last_modified_time: r.get(4)?,
+                        workspace_uris: r.get(5)?,
+                        status: r.get(6)?,
+                        source: r.get(7)?,
+                        project_id: r.get(8)?,
+                        agent_name: r.get(9)?,
+                        parent_conversation_id: r.get(10)?,
+                        nesting_depth: r.get(11)?,
+                        battle_id: r.get(12)?,
+                        winning_conversation_id: r.get(13)?,
+                        not_fully_idle: r.get(14)?,
+                        killed: r.get(15)?,
+                        last_user_input_time: r.get(16)?,
+                        last_user_input_step_index: r.get(17)?,
+                        app_data_dir: r.get(18)?,
+                        group_id: r.get(20)?,
+                    };
+                    let raw_summary: Option<Vec<u8>> = r.get(19)?;
+                    Ok((row, raw_summary))
+                })
+                .ok();
+
+            if let Some((row, raw_summary)) = row_opt {
+                files.push(NativeFile {
+                    relative_path: format!("antigravity/summary/{session_id}.json"),
+                    bytes: serde_json::to_vec_pretty(&row)?,
+                });
+                if let Some(blob) = raw_summary {
+                    files.push(NativeFile {
+                        relative_path: format!("antigravity/summary/{session_id}.raw_summary.bin"),
+                        bytes: blob,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+/// Restores a native Antigravity session (DB/PB + brain + summary row) so it appears in Antigravity's sidebar.
+/// Returns `Ok(false)` if the bundle has no native Antigravity files (e.g. came from Claude/Codex).
+pub fn restore_native_antigravity_session(
+    homes: &AgentHomes,
+    session_id: &str,
+    target_project_dir: &Path,
+    display_title: &str,
+    native_files: &[NativeFile],
+    force: bool,
+) -> Result<bool> {
+    let db_key = format!("antigravity/conversations/{session_id}.db");
+    let pb_key = format!("antigravity/conversations/{session_id}.pb");
+    let has_native_conv = native_files
+        .iter()
+        .any(|f| f.relative_path == db_key || f.relative_path == pb_key);
+    if !has_native_conv {
+        return Ok(false);
+    }
+
+    let summary_db = homes.antigravity_dir.join("conversation_summaries.db");
+    if summary_db.is_file()
+        && !force
+        && std::env::var_os("AGENTCTX_SKIP_PROCESS_CHECK").is_none()
+        && is_antigravity_running()
+    {
+        anyhow::bail!(
+            "Antigravity está ejecutándose en este equipo. Ciérralo por completo antes de restaurar una sesión nativa de Antigravity (o usa `--force` bajo tu responsabilidad)."
+        );
+    }
+
+    let brain_prefix = format!("antigravity/brain/{session_id}/");
+    for nf in native_files {
+        if let Some(rel) = nf.relative_path.strip_prefix(&brain_prefix) {
+            if is_safe_rel_path(rel) {
+                let dest = homes
+                    .antigravity_dir
+                    .join("brain")
+                    .join(session_id)
+                    .join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dest, &nf.bytes)?;
+            }
+        } else if nf.relative_path == db_key {
+            let dest = homes
+                .antigravity_dir
+                .join("conversations")
+                .join(format!("{session_id}.db"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dest, &nf.bytes)?;
+        } else if nf.relative_path == pb_key {
+            let dest = homes
+                .antigravity_dir
+                .join("conversations")
+                .join(format!("{session_id}.pb"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dest, &nf.bytes)?;
+        }
+    }
+
+    let sum_json_key = format!("antigravity/summary/{session_id}.json");
+    let raw_sum_key = format!("antigravity/summary/{session_id}.raw_summary.bin");
+    let summary_row: Option<NativeSummaryRow> = native_files
+        .iter()
+        .find(|f| f.relative_path == sum_json_key)
+        .and_then(|f| serde_json::from_slice(&f.bytes).ok());
+    let raw_summary: Option<Vec<u8>> = native_files
+        .iter()
+        .find(|f| f.relative_path == raw_sum_key)
+        .map(|f| f.bytes.clone());
+
+    let ws_uri = format_workspace_uri_json(target_project_dir);
+    let now_str = Utc::now().to_rfc3339();
+
+    if summary_db.is_file() {
+        let bak = summary_db.with_extension("db.bak");
+        fs::copy(&summary_db, &bak)
+            .with_context(|| format!("Failed to backup {}", summary_db.display()))?;
+    } else if let Some(parent) = summary_db.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let conn = Connection::open(&summary_db)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '',
+            source text NOT NULL DEFAULT '',
+            project_id text NOT NULL DEFAULT '',
+            agent_name text NOT NULL DEFAULT '',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0,
+            battle_id text NOT NULL DEFAULT '',
+            winning_conversation_id text NOT NULL DEFAULT '',
+            not_fully_idle numeric NOT NULL DEFAULT 0,
+            killed numeric NOT NULL DEFAULT 0,
+            last_user_input_time datetime NOT NULL,
+            last_user_input_step_index integer NOT NULL DEFAULT -1,
+            app_data_dir text NOT NULL DEFAULT '',
+            raw_summary blob,
+            group_id text NOT NULL DEFAULT ''
+        );",
+    )?;
+
+    let row = summary_row.unwrap_or_else(|| NativeSummaryRow {
+        conversation_id: session_id.to_string(),
+        title: display_title.to_string(),
+        preview: display_title.to_string(),
+        step_count: 0,
+        last_modified_time: now_str.clone(),
+        workspace_uris: ws_uri.clone(),
+        status: "CASCADE_RUN_STATUS_IDLE".to_string(),
+        source: String::new(),
+        project_id: String::new(),
+        agent_name: String::new(),
+        parent_conversation_id: String::new(),
+        nesting_depth: 0,
+        battle_id: String::new(),
+        winning_conversation_id: String::new(),
+        not_fully_idle: 0,
+        killed: 0,
+        last_user_input_time: now_str.clone(),
+        last_user_input_step_index: -1,
+        app_data_dir: "antigravity".to_string(),
+        group_id: String::new(),
+    });
+
+    let effective_title = if row.title.trim().is_empty() {
+        display_title.to_string()
+    } else {
+        row.title
+    };
+    let effective_preview = if row.preview.trim().is_empty() {
+        effective_title.clone()
+    } else {
+        row.preview
+    };
+
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries (
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, status, source, project_id, agent_name,
+            parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
+            not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
+            app_data_dir, raw_summary, group_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        params![
+            session_id,
+            effective_title,
+            effective_preview,
+            row.step_count,
+            row.last_modified_time,
+            ws_uri,
+            row.status,
+            row.source,
+            row.project_id,
+            row.agent_name,
+            row.parent_conversation_id,
+            row.nesting_depth,
+            row.battle_id,
+            row.winning_conversation_id,
+            row.not_fully_idle,
+            row.killed,
+            row.last_user_input_time,
+            row.last_user_input_step_index,
+            if row.app_data_dir.is_empty() {
+                "antigravity"
+            } else {
+                &row.app_data_dir
+            },
+            raw_summary,
+            row.group_id,
+        ],
+    )?;
+
+    let proto_cache = homes.antigravity_dir.join("agyhub_summaries_proto.pb");
+    if proto_cache.is_file() {
+        let bak = homes.antigravity_dir.join("agyhub_summaries_proto.pb.bak");
+        let _ = fs::rename(&proto_cache, &bak);
+    }
+
+    Ok(true)
+}
+
+fn snapshot_sqlite_bytes(db_path: &Path) -> Result<Vec<u8>> {
+    let src_conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let tmp = tempfile::NamedTempFile::new()?;
+    {
+        let mut dst_conn = Connection::open(tmp.path())?;
+        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+        backup.run_to_completion(100, Duration::from_millis(10), None)?;
+    }
+    Ok(fs::read(tmp.path())?)
+}
+
+fn format_workspace_uri_json(dir: &Path) -> String {
+    let raw = dir.to_string_lossy().replace('\\', "/");
+    let uri = if cfg!(windows) && raw.len() >= 2 && raw.as_bytes()[1] == b':' {
+        let drive = raw.chars().next().unwrap().to_ascii_lowercase();
+        let rest = &raw[2..];
+        format!("file:///{drive}%3A{rest}")
+    } else if raw.starts_with('/') {
+        format!("file://{raw}")
+    } else {
+        format!("file:///{raw}")
+    };
+    let encoded_spaces = uri.replace(' ', "%20");
+    serde_json::to_string(&vec![encoded_spaces]).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn is_antigravity_running() -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(out) = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq Antigravity.exe", "/NH"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            return text.contains("antigravity.exe");
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("pgrep")
+            .args(["-i", "antigravity"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
 }

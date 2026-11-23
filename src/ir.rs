@@ -70,6 +70,12 @@ pub struct RelativeFile {
     pub content: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct NativeFile {
+    pub relative_path: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,

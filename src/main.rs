@@ -191,6 +191,9 @@ fn main() -> Result<()> {
                 b.config.skills.len(),
                 b.config.mcp_servers.len()
             );
+            if !b.native_files.is_empty() {
+                println!("Native State:   {} file(s) included", b.native_files.len());
+            }
             for s in &b.sessions {
                 println!(
                     "  - Session `{}` ({} turns, {} artifacts): {}",
@@ -357,7 +360,16 @@ fn create_bundle_from_local(
         session_ids: vec![session.session_id.clone()],
     };
 
-    Ok(build_bundle(manifest, config, vec![session], redact))
+    let native_files = match from {
+        AgentKind::Antigravity => {
+            antigravity::collect_native_antigravity_files(homes, &session.session_id)?
+        }
+        _ => Vec::new(),
+    };
+
+    let mut bundle = build_bundle(manifest, config, vec![session], redact);
+    bundle.native_files = native_files;
+    Ok(bundle)
 }
 
 fn import_bundle_into_target(
@@ -431,18 +443,39 @@ fn import_bundle_into_target(
                 println!("Resume with:\n  codex resume {new_id}");
             }
             AgentKind::Antigravity => {
+                let restored_native = antigravity::restore_native_antigravity_session(
+                    homes,
+                    &session.session_id,
+                    target_project_dir,
+                    &display_title,
+                    &bundle.native_files,
+                    force,
+                )?;
                 let files = antigravity::write_context_into_project(
                     target_project_dir,
                     session,
                     &bundle.handoff,
                 )?;
-                println!(
-                    "Imported Antigravity context `{display_title}` ({} file(s)) under .agents/rules/ & .agents/context/",
-                    files.len()
-                );
-                println!(
-                    "Open this workspace in Antigravity: `.agents/rules/imported-handoff.md` loads automatically in new chats."
-                );
+                if restored_native {
+                    println!(
+                        "Restored native Antigravity session `{}` (`{display_title}`) into {}",
+                        session.session_id,
+                        homes.antigravity_dir.display()
+                    );
+                    println!(
+                        "Open Antigravity and open `{}`: the chat will appear in your sidebar.",
+                        target_project_dir.display()
+                    );
+                } else {
+                    println!(
+                        "Imported Antigravity context `{display_title}` ({} file(s)) under .agents/rules/ & .agents/context/",
+                        files.len()
+                    );
+                    println!(
+                        "Open `{}` in Antigravity and start a new chat: `.agents/rules/imported-handoff.md` auto-loads the summary and recent turns.",
+                        target_project_dir.display()
+                    );
+                }
             }
         }
     }

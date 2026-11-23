@@ -267,7 +267,164 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
     let ag_files =
         antigravity::write_context_into_project(&dst_proj, &loaded.sessions[0], &loaded.handoff)
             .unwrap();
-    assert!(ag_files.iter().any(|p| p.ends_with("imported-handoff.md")));
+    let rule_path = ag_files
+        .iter()
+        .find(|p| p.ends_with("imported-handoff.md"))
+        .expect("imported-handoff.md should exist");
+    let rule_text = fs::read_to_string(rule_path).unwrap();
+    assert!(rule_text.contains("## Recent Conversation Turns (Auto-Loaded)"));
+    assert!(rule_text.contains("Refactored auth cleanly."));
+}
+
+#[test]
+fn test_antigravity_native_pc_to_pc_migration() {
+    std::env::set_var("AGENTCTX_SKIP_PROCESS_CHECK", "1");
+    let pc1 = TempDir::new().unwrap();
+    let pc2 = TempDir::new().unwrap();
+    let homes1 = make_homes(&pc1);
+    let homes2 = make_homes(&pc2);
+
+    let sess_id = "native-agy-001";
+    let src_proj = pc1.path().join("my_app");
+    let dst_proj = pc2.path().join("my_app_pc2");
+    fs::create_dir_all(&src_proj).unwrap();
+    fs::create_dir_all(&dst_proj).unwrap();
+
+    // Seed brain + transcript + conversations/<id>.db + conversation_summaries.db on PC1
+    let logs = homes1
+        .antigravity_dir
+        .join("brain")
+        .join(sess_id)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-22T23:00:00Z","content":"<USER_REQUEST>\nBuild API\n</USER_REQUEST>"}"#,
+    )
+    .unwrap();
+    fs::write(
+        homes1
+            .antigravity_dir
+            .join("brain")
+            .join(sess_id)
+            .join("plan.md"),
+        "# Native Plan",
+    )
+    .unwrap();
+
+    fs::create_dir_all(homes1.antigravity_dir.join("conversations")).unwrap();
+    let conv_db = homes1
+        .antigravity_dir
+        .join("conversations")
+        .join(format!("{sess_id}.db"));
+    {
+        let conn = rusqlite::Connection::open(&conv_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+             INSERT INTO trajectory_meta VALUES ('t1', 'native-agy-001');",
+        )
+        .unwrap();
+    }
+
+    let raw_blob: Vec<u8> = vec![
+        0x0A, 0x09, b'B', b'u', b'i', b'l', b'd', b' ', b'A', b'P', b'I',
+    ];
+    let sum_db1 = homes1.antigravity_dir.join("conversation_summaries.db");
+    {
+        let conn = rusqlite::Connection::open(&sum_db1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+                preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+                status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+                project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+                battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle numeric NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0,
+                last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+                app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, last_user_input_time, app_data_dir, raw_summary) VALUES (?1, ?2, ?3, 1, '2026-11-22T23:00:00Z', '[\"file:///old\"]', 'CASCADE_RUN_STATUS_IDLE', '2026-11-22T23:00:00Z', 'antigravity', ?4)",
+            rusqlite::params![sess_id, "Build API Native", "Build API Native", raw_blob],
+        )
+        .unwrap();
+    }
+
+    // Export bundle with native files from PC1
+    let session =
+        antigravity::read_session(&homes1, sess_id, true, &src_proj.to_string_lossy()).unwrap();
+    let manifest = Manifest {
+        schema_version: "1.0".into(),
+        bundle_id: "b-native".into(),
+        created_at: Utc::now(),
+        source_agent: AgentKind::Antigravity,
+        source_os: std::env::consts::OS.into(),
+        source_project_path: src_proj.to_string_lossy().to_string(),
+        git: None,
+        compact: true,
+        redacted_secrets_count: 0,
+        session_ids: vec![],
+    };
+    let mut bundle = build_bundle(manifest, Default::default(), vec![session], true);
+    bundle.native_files = antigravity::collect_native_antigravity_files(&homes1, sess_id).unwrap();
+    assert!(!bundle.native_files.is_empty());
+
+    let bundle_path = pc1.path().join("native.ctx.tar.gz");
+    write_bundle_file(&bundle, &bundle_path).unwrap();
+
+    // Seed stale proto cache on PC2 to verify invalidation
+    fs::create_dir_all(&homes2.antigravity_dir).unwrap();
+    fs::write(
+        homes2.antigravity_dir.join("agyhub_summaries_proto.pb"),
+        b"stale-cache",
+    )
+    .unwrap();
+
+    // Restore on PC2
+    let loaded = read_bundle_file(&bundle_path).unwrap();
+    let restored = antigravity::restore_native_antigravity_session(
+        &homes2,
+        sess_id,
+        &dst_proj,
+        "Build API Native",
+        &loaded.native_files,
+        false,
+    )
+    .unwrap();
+    assert!(restored);
+    assert!(homes2
+        .antigravity_dir
+        .join("conversations")
+        .join(format!("{sess_id}.db"))
+        .is_file());
+    assert!(homes2
+        .antigravity_dir
+        .join("brain")
+        .join(sess_id)
+        .join("plan.md")
+        .is_file());
+    assert!(homes2
+        .antigravity_dir
+        .join("agyhub_summaries_proto.pb.bak")
+        .is_file());
+
+    let sum_db2 = homes2.antigravity_dir.join("conversation_summaries.db");
+    let conn2 = rusqlite::Connection::open(&sum_db2).unwrap();
+    let (title, ws_uris, blob): (String, String, Vec<u8>) = conn2
+        .query_row(
+            "SELECT title, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id=?1",
+            [sess_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "Build API Native");
+    assert!(ws_uris.contains("my_app_pc2"));
+    assert_eq!(blob, raw_blob);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use crate::handoff::generate_handoff;
-use crate::ir::{Manifest, ProjectConfig, UniversalSession};
+use crate::ir::{Manifest, NativeFile, ProjectConfig, UniversalSession};
 use crate::scrubber::{redact_secrets, remap_path_text};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
@@ -16,6 +16,7 @@ pub struct ContextBundle {
     pub config: ProjectConfig,
     pub sessions: Vec<UniversalSession>,
     pub handoff: String,
+    pub native_files: Vec<NativeFile>,
 }
 
 /// Applies secret redaction across config, sessions, and artifacts, updating manifest count.
@@ -129,6 +130,7 @@ pub fn build_bundle(
         config,
         sessions,
         handoff: String::new(),
+        native_files: Vec::new(),
     };
 
     if redact {
@@ -176,6 +178,12 @@ pub fn write_bundle_file(bundle: &ContextBundle, out_path: &Path) -> Result<()> 
         )?;
     }
 
+    for nf in &bundle.native_files {
+        let clean_rel = nf.relative_path.trim_start_matches(['/', '\\']);
+        let entry_path = format!("native/{clean_rel}");
+        append_bytes(&mut tar, &entry_path, &nf.bytes)?;
+    }
+
     let encoder = tar.into_inner()?;
     encoder.finish()?;
     Ok(())
@@ -191,10 +199,22 @@ pub fn read_bundle_file(path: &Path) -> Result<ContextBundle> {
     let mut config: Option<ProjectConfig> = None;
     let mut handoff = String::new();
     let mut sessions = Vec::new();
+    let mut native_files = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
         let entry_path = entry.path()?.to_string_lossy().replace('\\', "/");
+
+        if let Some(rel) = entry_path.strip_prefix("native/") {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            native_files.push(NativeFile {
+                relative_path: rel.to_string(),
+                bytes,
+            });
+            continue;
+        }
+
         let mut contents = String::new();
         entry.read_to_string(&mut contents)?;
 
@@ -219,6 +239,7 @@ pub fn read_bundle_file(path: &Path) -> Result<ContextBundle> {
         config,
         sessions,
         handoff,
+        native_files,
     })
 }
 
