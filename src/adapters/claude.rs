@@ -1,10 +1,11 @@
-use crate::adapters::{clean_preview, truncate_text, AgentHomes};
+use crate::adapters::{clean_preview, derive_display_title, truncate_text, AgentHomes};
 use crate::ir::{AgentKind, SessionInfo, ToolSummary, TurnRole, UniversalSession, UniversalTurn};
 use crate::scrubber::{encode_claude_project_slug, normalize_for_compare};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -44,10 +45,11 @@ pub fn list_sessions(
                     continue;
                 }
             }
-            let title = session
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("Claude session {stem}"));
+            let title = derive_display_title(
+                session.title.as_deref(),
+                &session.source_cwd,
+                &session.session_id,
+            );
             items.push(SessionInfo {
                 agent: AgentKind::ClaudeCode,
                 session_id: session.session_id,
@@ -157,9 +159,6 @@ fn parse_claude_jsonl(fallback_id: &str, path: &Path, compact: bool) -> Result<U
                 if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
                     let (text, tool_outputs) = extract_claude_content(content);
                     if !text.trim().is_empty() {
-                        if title.is_none() {
-                            title = Some(clean_preview(&text, 72));
-                        }
                         turns.push(UniversalTurn {
                             role: TurnRole::User,
                             timestamp: ts,
@@ -197,10 +196,17 @@ fn parse_claude_jsonl(fallback_id: &str, path: &Path, compact: bool) -> Result<U
                     }
                 }
             }
+            "custom-title" => {
+                if let Some(ct) = val.get("customTitle").and_then(|v| v.as_str()) {
+                    if !ct.trim().is_empty() {
+                        title = Some(clean_preview(ct, 80));
+                    }
+                }
+            }
             "summary" => {
                 if let Some(summary) = val.get("summary").and_then(|v| v.as_str()) {
                     if title.is_none() && !summary.trim().is_empty() {
-                        title = Some(clean_preview(summary, 72));
+                        title = Some(clean_preview(summary, 80));
                     }
                 }
             }
@@ -208,9 +214,11 @@ fn parse_claude_jsonl(fallback_id: &str, path: &Path, compact: bool) -> Result<U
         }
     }
 
+    let resolved_title = derive_display_title(title.as_deref(), &source_cwd, &session_id);
+
     Ok(UniversalSession {
         session_id,
-        title,
+        title: Some(resolved_title),
         created_at,
         updated_at,
         source_agent: AgentKind::ClaudeCode,
@@ -298,11 +306,13 @@ fn extract_claude_assistant_content(content: &Value) -> (String, Vec<ToolSummary
     (texts.join("\n"), tools)
 }
 
-/// Writes a UniversalSession into Claude Code's native `.jsonl` store so `claude --resume <id>` works.
+/// Writes a UniversalSession into Claude Code's `.jsonl`, `sessions-index.json`, and `history.jsonl`.
+#[allow(clippy::too_many_arguments)]
 pub fn write_session(
     homes: &AgentHomes,
     session: &UniversalSession,
     target_cwd: &str,
+    display_title: &str,
     git_branch: Option<&str>,
     handoff_note: Option<&str>,
     force: bool,
@@ -320,10 +330,26 @@ pub fn write_session(
     }
 
     let mut lines = Vec::new();
+    lines.push(serde_json::to_string(&json!({
+        "type": "permission-mode",
+        "permissionMode": "default",
+        "sessionId": out_session_id
+    }))?);
+    lines.push(serde_json::to_string(&json!({
+        "type": "custom-title",
+        "customTitle": display_title,
+        "sessionId": out_session_id
+    }))?);
+    lines.push(serde_json::to_string(&json!({
+        "type": "summary",
+        "summary": display_title
+    }))?);
+
     let mut parent_uuid: Option<String> = None;
     let branch = git_branch
         .or(session.git_branch.as_deref())
         .unwrap_or("main");
+    let mut message_count = 0usize;
 
     if let Some(note) = handoff_note {
         let user_uuid = Uuid::new_v4().to_string();
@@ -344,6 +370,7 @@ pub fn write_session(
         });
         lines.push(serde_json::to_string(&seed_user)?);
         parent_uuid = Some(user_uuid);
+        message_count += 1;
 
         let asst_uuid = Uuid::new_v4().to_string();
         let seed_asst = json!({
@@ -358,12 +385,13 @@ pub fn write_session(
             "message": {
                 "role": "assistant",
                 "content": [
-                    { "type": "text", "text": "Entendido. He cargado el contexto importado del proyecto y el historial previo para continuar." }
+                    { "type": "text", "text": format!("Entendido. He cargado el contexto de **{display_title}** para continuar.") }
                 ]
             }
         });
         lines.push(serde_json::to_string(&seed_asst)?);
         parent_uuid = Some(asst_uuid);
+        message_count += 1;
     }
 
     for turn in &session.turns {
@@ -421,8 +449,90 @@ pub fn write_session(
 
         lines.push(serde_json::to_string(&record)?);
         parent_uuid = Some(uuid);
+        message_count += 1;
     }
 
     fs::write(&dest_path, format!("{}\n", lines.join("\n")))?;
+    upsert_sessions_index(
+        &project_dir,
+        &out_session_id,
+        &dest_path,
+        display_title,
+        message_count,
+        branch,
+        target_cwd,
+    )?;
+    append_claude_history(
+        &homes.claude_dir,
+        display_title,
+        target_cwd,
+        &out_session_id,
+    )?;
     Ok((out_session_id, dest_path))
+}
+
+fn upsert_sessions_index(
+    project_dir: &Path,
+    session_id: &str,
+    full_path: &Path,
+    display_title: &str,
+    message_count: usize,
+    git_branch: &str,
+    project_path: &str,
+) -> Result<()> {
+    let idx_path = project_dir.join("sessions-index.json");
+    let now = Utc::now();
+    let mut root = if idx_path.is_file() {
+        fs::read_to_string(&idx_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or_else(|| json!({ "version": 1, "entries": [] }))
+    } else {
+        json!({ "version": 1, "entries": [] })
+    };
+
+    let entry = json!({
+        "sessionId": session_id,
+        "fullPath": full_path.to_string_lossy(),
+        "fileMtime": now.timestamp_millis(),
+        "firstPrompt": display_title,
+        "customTitle": display_title,
+        "summary": display_title,
+        "messageCount": message_count,
+        "created": now.to_rfc3339(),
+        "modified": now.to_rfc3339(),
+        "gitBranch": git_branch,
+        "projectPath": project_path,
+        "isSidechain": false
+    });
+
+    if let Some(arr) = root.get_mut("entries").and_then(|v| v.as_array_mut()) {
+        arr.retain(|item| item.get("sessionId").and_then(|v| v.as_str()) != Some(session_id));
+        arr.push(entry);
+    }
+    fs::write(&idx_path, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
+fn append_claude_history(
+    claude_dir: &Path,
+    display_title: &str,
+    project_path: &str,
+    session_id: &str,
+) -> Result<()> {
+    fs::create_dir_all(claude_dir)?;
+    let hist_path = claude_dir.join("history.jsonl");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&hist_path)?;
+    let line = json!({
+        "display": display_title,
+        "pastedContents": {},
+        "timestamp": Utc::now().timestamp_millis(),
+        "project": project_path,
+        "sessionId": session_id
+    });
+    writeln!(file, "{}", serde_json::to_string(&line)?)?;
+    Ok(())
 }

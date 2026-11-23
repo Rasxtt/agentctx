@@ -3,8 +3,9 @@ pub mod claude;
 pub mod codex;
 pub mod project_config;
 
+use crate::ir::UniversalSession;
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Base directories used to locate local agent state. Overridable for testing.
 #[derive(Debug, Clone)]
@@ -66,5 +67,71 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
     } else {
         let head: String = text.chars().take(max_chars).collect();
         format!("{head}\n...[truncated]")
+    }
+}
+
+pub fn project_name_from_path(path: &str) -> Option<String> {
+    let cleaned = path
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path.trim())
+        .trim_end_matches(['/', '\\']);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Path::new(cleaned)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Picks a clean display title using an explicit conversation name or project folder fallback (never raw first prompt).
+pub fn derive_display_title(
+    explicit_title: Option<&str>,
+    project_path: &str,
+    session_id: &str,
+) -> String {
+    if let Some(title) = explicit_title {
+        let cleaned = clean_preview(title, 80);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let short_id: String = session_id.chars().take(8).collect();
+    if let Some(proj) = project_name_from_path(project_path) {
+        format!("{proj} ({short_id})")
+    } else {
+        format!("Session {short_id}")
+    }
+}
+
+/// Formats the target conversation title shown in UI sidebars when importing/migrating.
+pub fn format_target_title(
+    override_title: Option<&str>,
+    session: &UniversalSession,
+    target_cwd: &str,
+) -> String {
+    if let Some(t) = override_title {
+        let cleaned = clean_preview(t, 80);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let proj_name = project_name_from_path(target_cwd);
+    if let Some(title) = &session.title {
+        let cleaned = clean_preview(title, 72);
+        if !cleaned.is_empty() {
+            if let Some(proj) = &proj_name {
+                if !cleaned.to_lowercase().contains(&proj.to_lowercase()) {
+                    return format!("[{proj}] {cleaned}");
+                }
+            }
+            return cleaned;
+        }
+    }
+    match proj_name {
+        Some(proj) => format!("[{proj}] Imported from {}", session.source_agent),
+        None => format!("Imported from {}", session.source_agent),
     }
 }

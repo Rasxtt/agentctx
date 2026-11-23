@@ -1,13 +1,95 @@
-use crate::adapters::{clean_preview, truncate_text, AgentHomes};
+use crate::adapters::{clean_preview, derive_display_title, truncate_text, AgentHomes};
 use crate::ir::{
     AgentKind, RelativeFile, SessionInfo, ToolSummary, TurnRole, UniversalSession, UniversalTurn,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Default)]
+struct SummaryMeta {
+    title: Option<String>,
+    workspace_path: Option<String>,
+}
+
+fn load_summary_metadata(antigravity_dir: &Path) -> HashMap<String, SummaryMeta> {
+    let mut map = HashMap::new();
+    let db_path = antigravity_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return map;
+    }
+
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return map;
+    };
+
+    let Ok(mut stmt) =
+        conn.prepare("SELECT conversation_id, title, workspace_uris FROM conversation_summaries")
+    else {
+        return map;
+    };
+
+    let Ok(rows) = stmt.query_map([], |row| {
+        let id: String = row.get(0)?;
+        let title: Option<String> = row.get(1)?;
+        let uris: Option<String> = row.get(2)?;
+        Ok((id, title, uris))
+    }) else {
+        return map;
+    };
+
+    for row in rows.flatten() {
+        let (id, title, uris) = row;
+        let clean_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let workspace_path = uris.as_deref().and_then(parse_first_workspace_uri);
+        map.insert(
+            id,
+            SummaryMeta {
+                title: clean_title,
+                workspace_path,
+            },
+        );
+    }
+
+    map
+}
+
+fn parse_first_workspace_uri(raw: &str) -> Option<String> {
+    let candidate = if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw.trim()) {
+        arr.into_iter().find(|s| !s.trim().is_empty())?
+    } else {
+        raw.split([',', '\n', ';'])
+            .map(|s| s.trim().trim_matches(['[', ']', '"', '\''].as_slice()))
+            .find(|s| !s.is_empty())?
+            .to_string()
+    };
+
+    if let Some(rest) = candidate.strip_prefix("file:///") {
+        let decoded = rest
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%20", " ");
+        #[cfg(windows)]
+        {
+            return Some(decoded.replace('/', "\\"));
+        }
+        #[cfg(not(windows))]
+        {
+            return Some(format!("/{decoded}"));
+        }
+    }
+    Some(candidate)
+}
 
 pub fn list_sessions(homes: &AgentHomes) -> Result<Vec<SessionInfo>> {
     let brain_dir = homes.antigravity_dir.join("brain");
@@ -15,6 +97,7 @@ pub fn list_sessions(homes: &AgentHomes) -> Result<Vec<SessionInfo>> {
         return Ok(Vec::new());
     }
 
+    let summaries = load_summary_metadata(&homes.antigravity_dir);
     let mut items = Vec::new();
     for entry in fs::read_dir(&brain_dir)? {
         let entry = entry?;
@@ -27,11 +110,20 @@ pub fn list_sessions(homes: &AgentHomes) -> Result<Vec<SessionInfo>> {
             continue;
         };
 
-        if let Ok(session) = parse_transcript(&session_id, &transcript_path, &entry.path(), true) {
-            let title = session
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("Antigravity session {session_id}"));
+        if let Ok(mut session) =
+            parse_transcript(&session_id, &transcript_path, &entry.path(), true)
+        {
+            let meta = summaries.get(&session_id);
+            if let Some(ws) = meta.and_then(|m| m.workspace_path.as_ref()) {
+                if !ws.is_empty() {
+                    session.source_cwd = ws.clone();
+                }
+            }
+            let title = derive_display_title(
+                meta.and_then(|m| m.title.as_deref()),
+                &session.source_cwd,
+                &session_id,
+            );
             items.push(SessionInfo {
                 agent: AgentKind::Antigravity,
                 session_id,
@@ -64,9 +156,23 @@ pub fn read_session(
     let transcript_path = find_transcript_path(&conv_dir, compact)
         .with_context(|| format!("No transcript.jsonl found inside {}", conv_dir.display()))?;
     let mut session = parse_transcript(session_id, &transcript_path, &conv_dir, compact)?;
+
+    let summaries = load_summary_metadata(&homes.antigravity_dir);
+    let meta = summaries.get(session_id);
+    if let Some(ws) = meta.and_then(|m| m.workspace_path.as_ref()) {
+        if !ws.is_empty() {
+            session.source_cwd = ws.clone();
+        }
+    }
     if session.source_cwd.is_empty() {
         session.source_cwd = fallback_cwd.to_string();
     }
+    session.title = Some(derive_display_title(
+        meta.and_then(|m| m.title.as_deref()),
+        &session.source_cwd,
+        session_id,
+    ));
+
     Ok(session)
 }
 
@@ -95,7 +201,7 @@ fn parse_transcript(
     let mut turns = Vec::new();
     let mut created_at: Option<DateTime<Utc>> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
-    let mut title: Option<String> = None;
+    let title: Option<String> = None;
     let mut inferred_cwd = String::new();
 
     for line in raw.lines() {
@@ -128,9 +234,6 @@ fn parse_transcript(
                 let cleaned = extract_user_request(raw_content);
                 if cleaned.is_empty() {
                     continue;
-                }
-                if title.is_none() {
-                    title = Some(clean_preview(&cleaned, 72));
                 }
                 let text = if compact {
                     truncate_text(&cleaned, 8000)
@@ -338,6 +441,17 @@ pub fn write_context_into_project(
     let session_md_path = ctx_dir.join(format!("session-{}.md", session.session_id));
     fs::write(&session_md_path, transcript_md)?;
     written.push(session_md_path);
+
+    let rules_dir = project_dir.join(".agents").join("rules");
+    fs::create_dir_all(&rules_dir)?;
+    let rule_path = rules_dir.join("imported-handoff.md");
+    let rule_body = format!(
+        "{}\n\nFull imported transcript: `.agents/context/session-{}.md`\n",
+        truncate_text(handoff_markdown, 18000),
+        session.session_id
+    );
+    fs::write(&rule_path, rule_body)?;
+    written.push(rule_path);
 
     for art in &session.artifacts {
         let dest = ctx_dir

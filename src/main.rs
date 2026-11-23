@@ -1,5 +1,5 @@
 use agentctx::adapters::project_config::{read_project_config, write_project_config};
-use agentctx::adapters::{antigravity, claude, codex, AgentHomes};
+use agentctx::adapters::{antigravity, claude, codex, format_target_title, AgentHomes};
 use agentctx::bundle::{
     build_bundle, read_bundle_file, remap_bundle_paths, write_bundle_file, ContextBundle,
 };
@@ -57,6 +57,8 @@ enum Commands {
         #[arg(long)]
         project: Option<PathBuf>,
         #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
         force: bool,
         #[arg(long)]
         no_handoff: bool,
@@ -71,6 +73,8 @@ enum Commands {
         session: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
         #[arg(long)]
         compact: bool,
         #[arg(long)]
@@ -101,6 +105,8 @@ enum Commands {
         name: String,
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -199,25 +205,35 @@ fn main() -> Result<()> {
             bundle,
             to,
             project,
+            title,
             force,
             no_handoff,
         } => {
             let proj = resolve_project_dir(project, &cwd)?;
             let mut b = read_bundle_file(&bundle)?;
-            import_bundle_into_target(&homes, &mut b, to, &proj, force, !no_handoff)?;
+            import_bundle_into_target(
+                &homes,
+                &mut b,
+                to,
+                &proj,
+                title.as_deref(),
+                force,
+                !no_handoff,
+            )?;
         }
         Commands::Migrate {
             from,
             to,
             session,
             project,
+            title,
             compact,
             force,
         } => {
             let proj = resolve_project_dir(project, &cwd)?;
             let mut b =
                 create_bundle_from_local(&homes, from, session.as_deref(), &proj, compact, true)?;
-            import_bundle_into_target(&homes, &mut b, to, &proj, force, true)?;
+            import_bundle_into_target(&homes, &mut b, to, &proj, title.as_deref(), force, true)?;
         }
         Commands::Push {
             from,
@@ -244,12 +260,13 @@ fn main() -> Result<()> {
             repo,
             name,
             project,
+            title,
             force,
         } => {
             let proj = resolve_project_dir(project, &cwd)?;
             let bundle_path = pull_bundle_from_git(&repo, &name)?;
             let mut b = read_bundle_file(&bundle_path)?;
-            import_bundle_into_target(&homes, &mut b, to, &proj, force, true)?;
+            import_bundle_into_target(&homes, &mut b, to, &proj, title.as_deref(), force, true)?;
         }
     }
 
@@ -348,6 +365,7 @@ fn import_bundle_into_target(
     bundle: &mut ContextBundle,
     to: AgentKind,
     target_project_dir: &Path,
+    title_override: Option<&str>,
     force: bool,
     include_handoff: bool,
 ) -> Result<()> {
@@ -391,23 +409,25 @@ fn import_bundle_into_target(
     let dst_branch = inspect_git_state(target_project_dir).and_then(|g| g.branch);
 
     for session in &bundle.sessions {
+        let display_title = format_target_title(title_override, session, &target_cwd);
         match to {
             AgentKind::ClaudeCode => {
                 let (new_id, path) = claude::write_session(
                     homes,
                     session,
                     &target_cwd,
+                    &display_title,
                     dst_branch.as_deref(),
                     handoff_opt,
                     force,
                 )?;
-                println!("Imported session -> {}", path.display());
+                println!("Imported session `{display_title}` -> {}", path.display());
                 println!("Resume with:\n  claude --resume {new_id}");
             }
             AgentKind::Codex => {
                 let (new_id, path) =
-                    codex::write_session(homes, session, &target_cwd, handoff_opt)?;
-                println!("Imported session -> {}", path.display());
+                    codex::write_session(homes, session, &target_cwd, &display_title, handoff_opt)?;
+                println!("Imported session `{display_title}` -> {}", path.display());
                 println!("Resume with:\n  codex resume {new_id}");
             }
             AgentKind::Antigravity => {
@@ -417,12 +437,11 @@ fn import_bundle_into_target(
                     &bundle.handoff,
                 )?;
                 println!(
-                    "Imported Antigravity context ({} file(s)) under .agents/context/",
+                    "Imported Antigravity context `{display_title}` ({} file(s)) under .agents/rules/ & .agents/context/",
                     files.len()
                 );
                 println!(
-                    "Start a new Antigravity chat in this workspace and mention `@.agents/context/handoff-{}.md`.",
-                    session.session_id
+                    "Open this workspace in Antigravity: `.agents/rules/imported-handoff.md` loads automatically in new chats."
                 );
             }
         }

@@ -94,9 +94,26 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
     let transcript = format!("{line1}\n{line2}\n");
     fs::write(logs_dir.join("transcript.jsonl"), transcript).unwrap();
 
+    // 1b. Seed Antigravity conversation_summaries.db so real title is resolved
+    let ag_db = homes.antigravity_dir.join("conversation_summaries.db");
+    {
+        let conn = rusqlite::Connection::open(&ag_db).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris) VALUES (?1, ?2, ?3)",
+            rusqlite::params![sess_id, "Auth Refactoring Plan", ""],
+        )
+        .unwrap();
+    }
+
     // 2. Build & write bundle
     let session =
         antigravity::read_session(&homes, sess_id, true, &src_proj.to_string_lossy()).unwrap();
+    assert_eq!(session.title.as_deref(), Some("Auth Refactoring Plan"));
     assert_eq!(session.turns.len(), 2);
     assert_eq!(session.artifacts.len(), 1);
     let touched = &session.turns[1].tool_summaries[0].files_touched[0];
@@ -144,37 +161,113 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
         write_project_config(&dst_proj, AgentKind::ClaudeCode, &loaded.config, true).unwrap();
     assert!(claude_written.contains(&"CLAUDE.md".to_string()));
     assert!(claude_written.contains(&".mcp.json".to_string()));
+    let display_title =
+        agentctx::adapters::format_target_title(None, &loaded.sessions[0], &dst_str);
+    assert_eq!(display_title, "[dst_proj] Auth Refactoring Plan");
     let (claude_id, claude_path) = claude::write_session(
         &homes,
         &loaded.sessions[0],
         &dst_str,
+        &display_title,
         Some("main"),
         Some(&loaded.handoff),
         true,
     )
     .unwrap();
     assert!(claude_path.is_file());
+    assert!(homes.claude_dir.join("history.jsonl").is_file());
+    assert!(claude_path
+        .parent()
+        .unwrap()
+        .join("sessions-index.json")
+        .is_file());
     let claude_read = claude::read_session(&homes, &claude_id, false).unwrap();
+    assert_eq!(claude_read.title.as_deref(), Some(display_title.as_str()));
     assert!(claude_read
         .turns
         .iter()
         .any(|t| t.role == TurnRole::User && t.text.contains("[REDACTED:ANTHROPIC_KEY]")));
     assert!(claude_read.turns.iter().any(|t| t.text.contains(&dst_str)));
 
-    // Import into Codex
+    // Import into Codex (with Codex Desktop SQLite DBs seeded)
+    std::env::set_var("AGENTCTX_SKIP_PROCESS_CHECK", "1");
+    fs::create_dir_all(&homes.codex_dir).unwrap();
+    let state_db = homes.codex_dir.join("state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, model_provider TEXT, cwd TEXT, title TEXT, sandbox_policy TEXT, approval_mode TEXT, tokens_used INTEGER, has_user_event INTEGER, archived INTEGER, cli_version TEXT, first_user_message TEXT, memory_mode TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, thread_source TEXT, preview TEXT, recency_at INTEGER, recency_at_ms INTEGER, history_mode TEXT, name TEXT, is_pinned INTEGER, project_id TEXT, originator TEXT, creator_user_id TEXT, creator_account_id TEXT);
+             CREATE TABLE project_roots (project_id TEXT, position INTEGER, path TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_roots (project_id, position, path) VALUES (?1, 0, ?2)",
+            rusqlite::params!["proj-uuid-1", &dst_str],
+        )
+        .unwrap();
+    }
+    let history_db = homes.codex_dir.join("thread_history_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&history_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER, duration_ms INTEGER, first_user_item_id TEXT, final_agent_item_id TEXT, rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, root_turn_id TEXT);
+             CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT, updated_at_ordinal INTEGER, started_at_ms INTEGER, completed_at_ms INTEGER);
+             CREATE TABLE thread_history_projection_state (thread_id TEXT, next_rollout_byte_offset INTEGER, next_rollout_ordinal INTEGER);",
+        )
+        .unwrap();
+    }
+
     let codex_written =
         write_project_config(&dst_proj, AgentKind::Codex, &loaded.config, true).unwrap();
     assert!(codex_written.contains(&"AGENTS.md".to_string()));
     assert!(codex_written.contains(&".codex/config.toml".to_string()));
-    let (codex_id, codex_path) =
-        codex::write_session(&homes, &loaded.sessions[0], &dst_str, Some(&loaded.handoff)).unwrap();
+    let (codex_id, codex_path) = codex::write_session(
+        &homes,
+        &loaded.sessions[0],
+        &dst_str,
+        &display_title,
+        Some(&loaded.handoff),
+    )
+    .unwrap();
     assert!(codex_path.is_file());
+    assert!(homes.codex_dir.join("session_index.jsonl").is_file());
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        let row: (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT name, history_mode, project_id FROM threads WHERE id=?1",
+                [&codex_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, display_title);
+        assert_eq!(row.1, "paginated");
+        assert_eq!(row.2.as_deref(), Some("proj-uuid-1"));
+
+        let hconn = rusqlite::Connection::open(&history_db).unwrap();
+        let item_count: i64 = hconn
+            .query_row(
+                "SELECT COUNT(*) FROM thread_items WHERE thread_id=?1",
+                [&codex_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(item_count >= 2);
+    }
+
     let codex_read = codex::read_session(&homes, &codex_id, false).unwrap();
     assert_eq!(codex_read.source_cwd, dst_str);
+    assert_eq!(codex_read.title.as_deref(), Some(display_title.as_str()));
     assert!(codex_read
         .turns
         .iter()
         .any(|t| t.text.contains("Refactored auth cleanly.")));
+
+    // Import into Antigravity auto-loaded rule + context
+    let ag_files =
+        antigravity::write_context_into_project(&dst_proj, &loaded.sessions[0], &loaded.handoff)
+            .unwrap();
+    assert!(ag_files.iter().any(|p| p.ends_with("imported-handoff.md")));
 }
 
 #[test]
