@@ -16,14 +16,30 @@ pub struct AgentHomes {
 
 impl AgentHomes {
     pub fn from_system() -> Result<Self> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not resolve user home directory"))?;
+        let base_home = match std::env::var_os("AGENTCTX_HOME") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => dirs::home_dir()
+                .ok_or_else(|| anyhow::anyhow!("Could not resolve user home directory"))?,
+        };
+
+        let antigravity_dir = env_path("AGENTCTX_ANTIGRAVITY_DIR")
+            .unwrap_or_else(|| base_home.join(".gemini").join("antigravity"));
+        let claude_dir =
+            env_path("AGENTCTX_CLAUDE_DIR").unwrap_or_else(|| base_home.join(".claude"));
+        let codex_dir = env_path("AGENTCTX_CODEX_DIR").unwrap_or_else(|| base_home.join(".codex"));
+
         Ok(Self {
-            antigravity_dir: home.join(".gemini").join("antigravity"),
-            claude_dir: home.join(".claude"),
-            codex_dir: home.join(".codex"),
+            antigravity_dir,
+            claude_dir,
+            codex_dir,
         })
     }
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn clean_preview(text: &str, max_chars: usize) -> String {
