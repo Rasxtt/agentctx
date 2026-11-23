@@ -76,10 +76,21 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
     .unwrap();
 
     let line1 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-22T23:00:00Z","content":"<USER_REQUEST>\nRefactor auth with key sk-ant-abcdefghijklmnopqrstuvwx\n</USER_REQUEST>"}"#;
-    let line2 = format!(
-        r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-22T23:00:05Z","content":"Refactored auth cleanly.","tool_calls":[{{"name":"edit_file","args":{{"Path":"{}/src/auth.rs"}}}}]}}"#,
-        src_proj.to_string_lossy().replace('\\', "/")
-    );
+    let quoted_path =
+        serde_json::to_string(&format!("{}\\src\\auth.rs", src_proj.to_string_lossy())).unwrap();
+    let line2 = serde_json::json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-11-22T23:00:05Z",
+        "content": "Refactored auth cleanly.",
+        "tool_calls": [{
+            "name": "edit_file",
+            "args": { "Path": quoted_path }
+        }]
+    })
+    .to_string();
     let transcript = format!("{line1}\n{line2}\n");
     fs::write(logs_dir.join("transcript.jsonl"), transcript).unwrap();
 
@@ -88,6 +99,11 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
         antigravity::read_session(&homes, sess_id, true, &src_proj.to_string_lossy()).unwrap();
     assert_eq!(session.turns.len(), 2);
     assert_eq!(session.artifacts.len(), 1);
+    let touched = &session.turns[1].tool_summaries[0].files_touched[0];
+    assert!(
+        !touched.contains(r"\\"),
+        "Expected unescaped path without double backslashes, got: {touched}"
+    );
 
     let cfg = read_project_config(&src_proj, AgentKind::Antigravity).unwrap();
     assert_eq!(cfg.rules.len(), 1);
@@ -118,6 +134,10 @@ fn test_antigravity_to_claude_and_codex_roundtrip() {
     fs::create_dir_all(&dst_proj).unwrap();
     let dst_str = dst_proj.to_string_lossy().to_string();
     remap_bundle_paths(&mut loaded, &dst_str);
+    let expected_src_line = format!("- **Source Path:** `{}`", src_proj.to_string_lossy());
+    let expected_dst_line = format!("- **Target Path:** `{dst_str}`");
+    assert!(loaded.handoff.contains(&expected_src_line));
+    assert!(loaded.handoff.contains(&expected_dst_line));
 
     // Import into Claude Code
     let claude_written =

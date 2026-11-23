@@ -261,6 +261,15 @@ fn extract_user_request(raw: &str) -> String {
     raw.trim().to_string()
 }
 
+fn decode_antigravity_arg(raw: &str) -> String {
+    if raw.starts_with('"') && raw.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+            return decoded;
+        }
+    }
+    raw.trim_matches('"').to_string()
+}
+
 fn summarize_tool_call(name: &str, args: &Value) -> (String, Vec<String>) {
     let mut files = Vec::new();
     let Some(obj) = args.as_object() else {
@@ -269,7 +278,7 @@ fn summarize_tool_call(name: &str, args: &Value) -> (String, Vec<String>) {
 
     for key in ["Path", "path", "TargetFile", "file_path"] {
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-            let cleaned = val.trim_matches('"').to_string();
+            let cleaned = decode_antigravity_arg(val);
             if !cleaned.is_empty() {
                 files.push(cleaned);
             }
@@ -277,10 +286,12 @@ fn summarize_tool_call(name: &str, args: &Value) -> (String, Vec<String>) {
     }
 
     if let Some(cmd) = obj.get("CommandLine").and_then(|v| v.as_str()) {
-        return (format!("cmd: {}", clean_preview(cmd, 80)), files);
+        let decoded = decode_antigravity_arg(cmd);
+        return (format!("cmd: {}", clean_preview(&decoded, 80)), files);
     }
     if let Some(query) = obj.get("query").and_then(|v| v.as_str()) {
-        return (format!("search: {}", clean_preview(query, 80)), files);
+        let decoded = decode_antigravity_arg(query);
+        return (format!("search: {}", clean_preview(&decoded, 80)), files);
     }
     if let Some(first) = files.first() {
         return (format!("{name}: {first}"), files);

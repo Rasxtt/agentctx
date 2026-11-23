@@ -90,7 +90,30 @@ pub fn remap_bundle_paths(bundle: &mut ContextBundle, target_root: &str) {
             art.content = remap_path_text(&art.content, &session_from, target_root);
         }
     }
-    bundle.handoff = remap_path_text(&bundle.handoff, &from, target_root);
+    bundle.handoff = remap_handoff_preserving_origin(&bundle.handoff, &from, target_root);
+}
+
+fn remap_handoff_preserving_origin(handoff: &str, from_root: &str, target_root: &str) -> String {
+    let mut lines = Vec::new();
+    let mut has_target_line = handoff.lines().any(|l| l.starts_with("- **Target Path:**"));
+
+    for line in handoff.lines() {
+        if line.starts_with("- **Source Path:**") {
+            lines.push(line.to_string());
+            if !has_target_line && from_root != target_root {
+                lines.push(format!("- **Target Path:** `{target_root}`"));
+                has_target_line = true;
+            }
+        } else {
+            lines.push(remap_path_text(line, from_root, target_root));
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if handoff.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 pub fn build_bundle(
