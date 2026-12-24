@@ -542,10 +542,11 @@ impl AgentCtxApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
         let (focus_search, do_refresh, move_delta) = ctx.input(|i| {
             let search = i.modifiers.command && i.key_pressed(Key::K);
             let refresh = (i.modifiers.command && i.key_pressed(Key::R)) || i.key_pressed(Key::F5);
-            let delta = if !ctx.wants_keyboard_input() {
+            let delta = if !wants_kb {
                 if i.key_pressed(Key::ArrowDown) {
                     1isize
                 } else if i.key_pressed(Key::ArrowUp) {

@@ -47,7 +47,13 @@ pub struct RunningProcesses {
 pub fn check_running_processes() -> RunningProcesses {
     #[cfg(windows)]
     {
-        if let Ok(out) = Command::new("tasklist").args(["/NH"]).output() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("tasklist")
+            .args(["/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
             let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
             return RunningProcesses {
                 antigravity: text.contains("antigravity.exe"),

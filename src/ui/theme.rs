@@ -161,8 +161,8 @@ fn load_native_fonts(ctx: &egui::Context) {
 
     let proportional_candidates: &[&str] = if cfg!(windows) {
         &[
-            r"C:\Windows\Fonts\SegUIVar.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\SegUIVar.ttf",
             r"C:\Windows\Fonts\bahnschrift.ttf",
         ]
     } else if cfg!(target_os = "macos") {
