@@ -1,7 +1,7 @@
 pub mod components;
 pub mod theme;
 
-use crate::adapters::{project_name_from_path, AgentHomes};
+use crate::adapters::AgentHomes;
 use crate::ir::{AgentKind, SessionInfo, TurnRole, UniversalSession};
 use crate::service::{
     check_running_processes, collect_sessions, create_bundle_from_local, export_bundle_to_path,
@@ -10,15 +10,19 @@ use crate::service::{
 };
 use anyhow::Result;
 use components::{
-    agent_badge, brand_mark, card_frame, ghost_button, path_picker_row, primary_button,
-    process_badge, secondary_button, section_label, segmented_control, session_list_card,
-    status_pill, target_agent_card, toast_banner, transfer_pipeline_banner, PickerMode,
+    agent_tag, brand_mark, browse_path_row, cyan_cta_button, destination_card, dotted_pipeline_box,
+    e2e_lock_badge, floating_toast, flush_session_row, folder_glyph, header_process_pill,
+    icon_square_button, panel_card, search_input_bar, secondary_button, section_caps,
+    sidebar_filter_bar, underline_tabs, HeaderIcon, PickerMode,
 };
-use eframe::egui::{self, Color32, Key, RichText, Rounding, Stroke};
+use eframe::egui::{
+    self, Color32, CursorIcon, FontId, Key, RichText, Rounding, Sense, Stroke, Vec2,
+};
 use std::path::PathBuf;
 use theme::{
-    agent_color, configure_modern_theme, with_alpha, ACCENT, BG_BASE, BG_INPUT, BG_SIDEBAR,
-    BG_SURFACE, BORDER_SUBTLE, DANGER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    agent_color, configure_modern_theme, format_bytes_human, format_relative_time, with_alpha,
+    ACCENT, BG_BASE, BG_CARD, BG_INPUT, BG_SIDEBAR, BG_SURFACE, BORDER_DIVIDER, BORDER_SUBTLE,
+    DANGER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +36,8 @@ enum WorkspaceTab {
 pub fn run_gui() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([1200.0, 770.0])
+            .with_min_inner_size([940.0, 620.0])
             .with_title("agentctx — Universal AI Agent Context Bridge"),
         ..Default::default()
     };
@@ -60,6 +64,7 @@ struct AgentCtxApp {
     preview_error: Option<String>,
 
     tab: WorkspaceTab,
+    show_settings_bar: bool,
     target_agent: AgentKind,
     target_project: String,
     title_override: String,
@@ -81,7 +86,8 @@ struct AgentCtxApp {
     procs: RunningProcesses,
     toast_visible: bool,
     toast_error: bool,
-    toast_message: String,
+    toast_headline: String,
+    toast_detail: Option<String>,
     last_resume_cmd: Option<String>,
     just_copied: bool,
     id_copied: bool,
@@ -104,6 +110,7 @@ impl AgentCtxApp {
             preview_session: None,
             preview_error: None,
             tab: WorkspaceTab::Migrate,
+            show_settings_bar: false,
             target_agent: AgentKind::Codex,
             target_project: cwd.clone(),
             title_override: String::new(),
@@ -124,7 +131,8 @@ impl AgentCtxApp {
             procs: check_running_processes(),
             toast_visible: false,
             toast_error: false,
-            toast_message: String::new(),
+            toast_headline: String::new(),
+            toast_detail: None,
             last_resume_cmd: None,
             just_copied: false,
             id_copied: false,
@@ -152,9 +160,9 @@ impl AgentCtxApp {
                         }
                     }
                 }
-                Err(e) => self.show_error(format!("Error al listar sesiones: {e}")),
+                Err(e) => self.show_error("Failed to list sessions", Some(e.to_string())),
             },
-            Err(e) => self.show_error(format!("No se pudo resolver el directorio home: {e}")),
+            Err(e) => self.show_error("Home directory error", Some(e.to_string())),
         }
     }
 
@@ -211,17 +219,19 @@ impl AgentCtxApp {
         }
     }
 
-    fn show_ok(&mut self, msg: impl Into<String>) {
+    fn show_ok(&mut self, headline: impl Into<String>, detail: Option<String>) {
         self.toast_visible = true;
         self.toast_error = false;
-        self.toast_message = msg.into();
+        self.toast_headline = headline.into();
+        self.toast_detail = detail;
         self.just_copied = false;
     }
 
-    fn show_error(&mut self, msg: impl Into<String>) {
+    fn show_error(&mut self, headline: impl Into<String>, detail: Option<String>) {
         self.toast_visible = true;
         self.toast_error = true;
-        self.toast_message = msg.into();
+        self.toast_headline = headline.into();
+        self.toast_detail = detail;
         self.last_resume_cmd = None;
         self.just_copied = false;
     }
@@ -236,41 +246,35 @@ impl AgentCtxApp {
     }
 
     fn display_import_report(&mut self, report: &ImportReport) {
-        let mut lines = Vec::new();
+        self.last_resume_cmd = None;
+        let mut details = Vec::new();
         if let Some(warn) = &report.git_warning {
-            lines.push(format!("Aviso Git: {warn}"));
+            details.push(warn.clone());
         }
         if !report.written_configs.is_empty() {
-            lines.push(format!(
-                "Configuración aplicada: {}",
-                report.written_configs.join(", ")
-            ));
+            details.push(format!("Config: {}", report.written_configs.join(", ")));
         }
-        self.last_resume_cmd = None;
         for s in &report.sessions {
-            lines.push(format!(
-                "Sesión `{}` ({}) → {}",
-                s.display_title,
-                s.agent,
-                s.primary_path.display()
-            ));
-            for note in &s.notes {
-                lines.push(format!("  • {note}"));
-            }
             if let Some(cmd) = &s.resume_command {
                 self.last_resume_cmd = Some(cmd.clone());
+            } else if let Some(first_note) = s.notes.first() {
+                details.push(first_note.clone());
             }
         }
-        self.show_ok(lines.join("\n"));
+        let detail_opt = (!details.is_empty()).then(|| details.join("  ·  "));
+        self.show_ok("Session migrated successfully", detail_opt);
     }
 
     fn run_migrate(&mut self) {
         let Some(sel) = self.selected_session().cloned() else {
-            self.show_error("Primero selecciona una sesión en el panel izquierdo.");
+            self.show_error(
+                "No session selected",
+                Some("Pick a session from the sidebar first.".into()),
+            );
             return;
         };
         let Some(homes) = self.homes.as_ref().ok().cloned() else {
-            self.show_error("No se pudo acceder a las carpetas locales de agentes.");
+            self.show_error("Agent homes unavailable", None);
             return;
         };
         let proj = match resolve_project_dir(
@@ -279,7 +283,7 @@ impl AgentCtxApp {
         ) {
             Ok(p) => p,
             Err(e) => {
-                self.show_error(format!("Ruta de proyecto inválida: {e}"));
+                self.show_error("Invalid destination folder", Some(e.to_string()));
                 return;
             }
         };
@@ -309,21 +313,24 @@ impl AgentCtxApp {
                 self.display_import_report(&report);
                 self.refresh_sessions();
             }
-            Err(e) => self.show_error(format!("Error al migrar: {e}")),
+            Err(e) => self.show_error("Migration failed", Some(e.to_string())),
         }
     }
 
     fn run_export(&mut self) {
         let Some(sel) = self.selected_session().cloned() else {
-            self.show_error("Primero selecciona una sesión para exportar.");
+            self.show_error("No session selected", None);
             return;
         };
         let Some(homes) = self.homes.as_ref().ok().cloned() else {
-            self.show_error("No se pudo acceder a las carpetas locales de agentes.");
+            self.show_error("Agent homes unavailable", None);
             return;
         };
         if self.encrypt_bundle && self.password.trim().is_empty() {
-            self.show_error("Ingresa una contraseña para cifrar el paquete E2E.");
+            self.show_error(
+                "Password required",
+                Some("Enter a passphrase for E2E encryption.".into()),
+            );
             return;
         }
         let proj_path = if !sel.cwd.is_empty() {
@@ -334,7 +341,7 @@ impl AgentCtxApp {
         let proj = match resolve_project_dir(Some(proj_path), &PathBuf::from(".")) {
             Ok(p) => p,
             Err(e) => {
-                self.show_error(format!("Ruta de proyecto inválida: {e}"));
+                self.show_error("Invalid project path", Some(e.to_string()));
                 return;
             }
         };
@@ -357,18 +364,21 @@ impl AgentCtxApp {
         ) {
             Ok(b) => {
                 let enc_label = if pass.is_some() {
-                    "Cifrado E2E"
+                    "E2E encrypted"
                 } else {
-                    "Sin cifrar"
+                    "Unencrypted"
                 };
                 self.last_resume_cmd = None;
-                self.show_ok(format!(
-                    "Paquete exportado [{enc_label}] • {} secreto(s) redactado(s)\n→ {}",
-                    b.manifest.redacted_secrets_count,
-                    out.display()
-                ));
+                self.show_ok(
+                    format!("Bundle exported ({enc_label})"),
+                    Some(format!(
+                        "{} secret(s) redacted  ·  {}",
+                        b.manifest.redacted_secrets_count,
+                        out.display()
+                    )),
+                );
             }
-            Err(e) => self.show_error(format!("Error al exportar: {e}")),
+            Err(e) => self.show_error("Export failed", Some(e.to_string())),
         }
     }
 
@@ -377,40 +387,41 @@ impl AgentCtxApp {
         match inspect_bundle_path(&path, self.active_password()) {
             Ok(rep) => {
                 let b = rep.bundle;
-                let enc = if rep.encrypted { "Sí (E2E)" } else { "No" };
+                let enc = if rep.encrypted { "E2E" } else { "Plain" };
                 let git_str = b
                     .manifest
                     .git
                     .as_ref()
                     .map(|g| {
                         format!(
-                            "{} @ {}",
+                            "{}@{}",
                             g.branch.as_deref().unwrap_or("-"),
                             g.commit_sha
                                 .as_deref()
-                                .map(|s| &s[..s.len().min(8)])
+                                .map(|s| &s[..s.len().min(7)])
                                 .unwrap_or("-")
                         )
                     })
                     .unwrap_or_else(|| "-".into());
                 self.last_resume_cmd = None;
-                self.show_ok(format!(
-                    "Paquete válido • Cifrado: {enc} • Origen: {} ({})\nGit: {git_str} • Reglas: {}, Skills: {}, MCPs: {}, Nativos: {}",
-                    b.manifest.source_agent,
-                    b.manifest.source_project_path,
-                    b.config.rules.len(),
-                    b.config.skills.len(),
-                    b.config.mcp_servers.len(),
-                    b.native_files.len()
-                ));
+                self.show_ok(
+                    format!("Valid {enc} bundle from {}", b.manifest.source_agent),
+                    Some(format!(
+                        "Git: {git_str}  ·  {} rules, {} skills, {} MCPs, {} native file(s)",
+                        b.config.rules.len(),
+                        b.config.skills.len(),
+                        b.config.mcp_servers.len(),
+                        b.native_files.len()
+                    )),
+                );
             }
-            Err(e) => self.show_error(format!("No se pudo inspeccionar el bundle: {e}")),
+            Err(e) => self.show_error("Inspect failed", Some(e.to_string())),
         }
     }
 
     fn run_import_file(&mut self) {
         let Some(homes) = self.homes.as_ref().ok().cloned() else {
-            self.show_error("No se pudo acceder a las carpetas locales de agentes.");
+            self.show_error("Agent homes unavailable", None);
             return;
         };
         let path = PathBuf::from(self.bundle_in_path.trim());
@@ -420,7 +431,7 @@ impl AgentCtxApp {
         ) {
             Ok(p) => p,
             Err(e) => {
-                self.show_error(format!("Ruta destino inválida: {e}"));
+                self.show_error("Invalid destination folder", Some(e.to_string()));
                 return;
             }
         };
@@ -442,21 +453,24 @@ impl AgentCtxApp {
                 self.display_import_report(&report);
                 self.refresh_sessions();
             }
-            Err(e) => self.show_error(format!("Error al importar: {e}")),
+            Err(e) => self.show_error("Import failed", Some(e.to_string())),
         }
     }
 
     fn run_git_push(&mut self) {
         let Some(sel) = self.selected_session().cloned() else {
-            self.show_error("Selecciona una sesión para hacer push.");
+            self.show_error("No session selected", None);
             return;
         };
         let Some(homes) = self.homes.as_ref().ok().cloned() else {
-            self.show_error("No se pudo acceder a las carpetas locales de agentes.");
+            self.show_error("Agent homes unavailable", None);
             return;
         };
         if self.encrypt_bundle && self.password.trim().is_empty() {
-            self.show_error("Ingresa una contraseña para cifrar antes de hacer push.");
+            self.show_error(
+                "Password required",
+                Some("Enter a passphrase for E2E push.".into()),
+            );
             return;
         }
         let proj_path = if !sel.cwd.is_empty() {
@@ -467,7 +481,7 @@ impl AgentCtxApp {
         let proj = match resolve_project_dir(Some(proj_path), &PathBuf::from(".")) {
             Ok(p) => p,
             Err(e) => {
-                self.show_error(format!("Ruta inválida: {e}"));
+                self.show_error("Invalid project path", Some(e.to_string()));
                 return;
             }
         };
@@ -490,23 +504,26 @@ impl AgentCtxApp {
         ) {
             Ok((dest, redacted, encrypted)) => {
                 let enc_txt = if encrypted {
-                    "Cifrado E2E"
+                    "E2E encrypted"
                 } else {
-                    "Sin cifrar"
+                    "Unencrypted"
                 };
                 self.last_resume_cmd = None;
-                self.show_ok(format!(
-                    "Push completado [{enc_txt}] • {redacted} secreto(s) redactado(s)\n→ {}",
-                    dest.display()
-                ));
+                self.show_ok(
+                    format!("Git push complete ({enc_txt})"),
+                    Some(format!(
+                        "{redacted} secret(s) redacted  ·  {}",
+                        dest.display()
+                    )),
+                );
             }
-            Err(e) => self.show_error(format!("Error en push: {e}")),
+            Err(e) => self.show_error("Git push failed", Some(e.to_string())),
         }
     }
 
     fn run_git_pull(&mut self) {
         let Some(homes) = self.homes.as_ref().ok().cloned() else {
-            self.show_error("No se pudo acceder a las carpetas locales de agentes.");
+            self.show_error("Agent homes unavailable", None);
             return;
         };
         let proj = match resolve_project_dir(
@@ -515,7 +532,7 @@ impl AgentCtxApp {
         ) {
             Ok(p) => p,
             Err(e) => {
-                self.show_error(format!("Ruta inválida: {e}"));
+                self.show_error("Invalid destination folder", Some(e.to_string()));
                 return;
             }
         };
@@ -537,7 +554,7 @@ impl AgentCtxApp {
                 self.display_import_report(&report);
                 self.refresh_sessions();
             }
-            Err(e) => self.show_error(format!("Error en pull: {e}")),
+            Err(e) => self.show_error("Git pull failed", Some(e.to_string())),
         }
     }
 
@@ -587,13 +604,13 @@ impl eframe::App for AgentCtxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_shortcuts(ctx);
 
-        // Top Bar (Linear / Zed minimal chrome)
+        // 1. Top Header Bar
         egui::TopBottomPanel::top("top_header")
             .frame(
                 egui::Frame::none()
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIVIDER))
+                    .inner_margin(egui::Margin::symmetric(18.0, 11.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -611,150 +628,146 @@ impl eframe::App for AgentCtxApp {
                         .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("v0.1").small().color(TEXT_MUTED));
+                            ui.label(RichText::new("v0.1").size(10.8).color(TEXT_MUTED));
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost_button(ui, "Actualizar  (F5)").clicked() {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if icon_square_button(ui, HeaderIcon::Settings, self.show_settings_bar)
+                            .on_hover_text("Migration options (--compact / --force)")
+                            .clicked()
+                        {
+                            self.show_settings_bar = !self.show_settings_bar;
+                        }
+                        if icon_square_button(ui, HeaderIcon::Refresh, false)
+                            .on_hover_text("Refresh sessions & process status (F5)")
+                            .clicked()
+                        {
                             self.refresh_sessions();
                         }
-                        ui.add_space(6.0);
-                        process_badge(ui, "Codex Desktop", self.procs.codex);
-                        process_badge(ui, "Antigravity", self.procs.antigravity);
+                        header_process_pill(ui, "Antigravity", self.procs.antigravity);
+                        header_process_pill(ui, "Codex Desktop", self.procs.codex);
                     });
                 });
-            });
 
-        // Bottom Sonner-style Toast (only visible when there is feedback)
-        if self.toast_visible {
-            egui::TopBottomPanel::bottom("toast_panel")
-                .frame(
+                if self.show_settings_bar {
+                    ui.add_space(8.0);
                     egui::Frame::none()
                         .fill(BG_BASE)
-                        .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
-                )
-                .show(ctx, |ui| {
-                    let (copied, dismissed) = toast_banner(
-                        ui,
-                        self.toast_error,
-                        &self.toast_message,
-                        self.last_resume_cmd.as_deref(),
-                        self.just_copied,
-                    );
-                    if copied {
-                        if let Some(cmd) = &self.last_resume_cmd {
-                            ui.ctx().copy_text(cmd.clone());
-                            self.just_copied = true;
-                        }
-                    }
-                    if dismissed {
-                        self.toast_visible = false;
-                    }
-                });
-        }
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Options:")
+                                        .size(11.8)
+                                        .strong()
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.checkbox(
+                                    &mut self.compact,
+                                    "Compact long tool outputs (--compact)",
+                                );
+                                ui.add_space(10.0);
+                                ui.checkbox(&mut self.force, "Overwrite existing files (--force)");
+                            });
+                        });
+                }
+            });
 
-        // Left Session Explorer Rail
-        egui::SidePanel::left("sessions_rail")
-            .default_width(348.0)
-            .min_width(290.0)
-            .max_width(440.0)
+        // 2. Left Sidebar (Flush list with 1px horizontal dividers)
+        egui::SidePanel::left("sessions_sidebar")
+            .default_width(310.0)
+            .min_width(275.0)
+            .max_width(400.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::same(12.0)),
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIVIDER))
+                    .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
-                section_label(ui, "Sesiones locales");
-                ui.add_space(6.0);
-
-                let filter_items = vec![
-                    (None, format!("Todos {}", self.count_by_agent(None))),
-                    (
-                        Some(AgentKind::Antigravity),
-                        format!("AGY {}", self.count_by_agent(Some(AgentKind::Antigravity))),
-                    ),
-                    (
-                        Some(AgentKind::ClaudeCode),
-                        format!(
-                            "Claude {}",
-                            self.count_by_agent(Some(AgentKind::ClaudeCode))
-                        ),
-                    ),
-                    (
-                        Some(AgentKind::Codex),
-                        format!("Codex {}", self.count_by_agent(Some(AgentKind::Codex))),
-                    ),
-                ];
-                segmented_control(ui, &mut self.filter_agent, &filter_items);
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let clear_w = if self.search_query.is_empty() {
-                        0.0
-                    } else {
-                        28.0
-                    };
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Buscar sesiones...  (Ctrl+K)")
-                            .desired_width((ui.available_width() - clear_w).max(100.0)),
-                    );
-                    if self.focus_search_next {
-                        search_resp.request_focus();
+                // Top filter & search block with 14px padding
+                egui::Frame::none()
+                    .inner_margin(egui::Margin {
+                        left: 14.0,
+                        right: 14.0,
+                        top: 14.0,
+                        bottom: 12.0,
+                    })
+                    .show(ui, |ui| {
+                        let filter_items = [
+                            (None, "All", self.count_by_agent(None)),
+                            (
+                                Some(AgentKind::Antigravity),
+                                "AGY",
+                                self.count_by_agent(Some(AgentKind::Antigravity)),
+                            ),
+                            (
+                                Some(AgentKind::ClaudeCode),
+                                "Claude",
+                                self.count_by_agent(Some(AgentKind::ClaudeCode)),
+                            ),
+                            (
+                                Some(AgentKind::Codex),
+                                "Codex",
+                                self.count_by_agent(Some(AgentKind::Codex)),
+                            ),
+                        ];
+                        sidebar_filter_bar(ui, &mut self.filter_agent, &filter_items);
+                        ui.add_space(9.0);
+                        let focus_now = self.focus_search_next;
                         self.focus_search_next = false;
-                    }
-                    if !self.search_query.is_empty() && ghost_button(ui, "✕").clicked() {
-                        self.search_query.clear();
-                    }
-                });
+                        search_input_bar(ui, &mut self.search_query, focus_now);
+                    });
 
-                ui.add_space(10.0);
+                // Hairline separator before session list
+                let y = ui.cursor().min.y;
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(ui.min_rect().left(), y),
+                        egui::Pos2::new(ui.max_rect().right(), y),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_DIVIDER),
+                );
 
                 let visible = self.filtered_sessions();
                 if visible.is_empty() {
-                    ui.add_space(24.0);
+                    ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Sin sesiones que coincidan")
-                                .color(TEXT_SECONDARY)
-                                .strong(),
+                            RichText::new("No matching sessions")
+                                .size(13.0)
+                                .color(TEXT_SECONDARY),
                         );
+                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Cambia el filtro o pulsa Actualizar (F5).")
-                                .small()
+                            RichText::new("Clear search or press F5 to refresh")
+                                .size(11.5)
                                 .color(TEXT_MUTED),
                         );
                     });
                 } else {
                     let mut clicked_id: Option<String> = None;
                     egui::ScrollArea::vertical()
-                        .id_salt("session_rail_scroll")
+                        .id_salt("flush_sessions_scroll")
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
                             for sess in &visible {
                                 let selected =
                                     self.selected_id.as_deref() == Some(sess.session_id.as_str());
-                                let proj = project_name_from_path(&sess.cwd)
-                                    .unwrap_or_else(|| "Sin proyecto".to_string());
-                                let short_id: String = sess.session_id.chars().take(8).collect();
-                                let date_str = sess
-                                    .updated_at
-                                    .map(|d| d.format("%d %b %H:%M").to_string())
-                                    .unwrap_or_else(|| "-".into());
-
-                                if session_list_card(
+                                let rel = format_relative_time(sess.updated_at);
+                                if flush_session_row(
                                     ui,
                                     sess.agent,
                                     &sess.title,
-                                    &proj,
-                                    &short_id,
                                     sess.turn_count,
-                                    &date_str,
+                                    &rel,
                                     selected,
                                 ) {
                                     clicked_id = Some(sess.session_id.clone());
                                 }
-                                ui.add_space(6.0);
                             }
                         });
 
@@ -764,125 +777,192 @@ impl eframe::App for AgentCtxApp {
                 }
             });
 
-        // Main Workspace Canvas
+        // 3. Central Workspace Canvas
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(22.0, 16.0)),
+                    .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
-                // Hero Context Header for Selected Session
+                // Hero Session Header Card
                 if let Some(sel) = self.selected_session().cloned() {
-                    card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            agent_badge(ui, sel.agent);
-                            ui.label(
-                                RichText::new(&sel.title)
-                                    .size(16.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let copy_lbl = if self.id_copied {
-                                        "ID copiado"
-                                    } else {
-                                        "Copiar ID"
-                                    };
-                                    if ghost_button(ui, copy_lbl).clicked() {
-                                        ui.ctx().copy_text(sel.session_id.clone());
-                                        self.id_copied = true;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("ID: {}", sel.session_id))
-                                    .font(egui::TextStyle::Monospace.resolve(ui.style()))
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.label(RichText::new("•").color(TEXT_MUTED));
-                            ui.label(
-                                RichText::new(format!("{} turnos", sel.turn_count))
-                                    .small()
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(9.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 11.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(
+                                    RichText::new(&sel.title)
+                                        .size(16.8)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                let short_id: String = sel.session_id.chars().take(8).collect();
+                                let id_label = if self.id_copied {
+                                    "Copied ID!".to_string()
+                                } else {
+                                    format!("ID: ses_{short_id}")
+                                };
+                                let id_btn = ui
+                                    .scope(|ui| {
+                                        ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+                                        ui.add(
+                                            egui::Button::new(
+                                                RichText::new(id_label)
+                                                    .font(FontId::monospace(11.0))
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .fill(BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(Rounding::same(5.0)),
+                                        )
+                                    })
+                                    .inner;
+                                if id_btn.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if id_btn.on_hover_text(&sel.session_id).clicked() {
+                                    ui.ctx().copy_text(sel.session_id.clone());
+                                    self.id_copied = true;
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                folder_glyph(ui);
+                                let path_display = if sel.cwd.is_empty() {
+                                    "No workspace bound".to_string()
+                                } else {
+                                    sel.cwd.clone()
+                                };
+                                ui.label(
+                                    RichText::new(path_display).size(11.8).color(TEXT_SECONDARY),
+                                );
+                                ui.label(RichText::new("·").color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(format!("{} turns", sel.turn_count))
+                                        .size(11.8)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                if let Ok(meta) = std::fs::metadata(&sel.source_path) {
+                                    ui.label(RichText::new("·").color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} Context",
+                                            format_bytes_human(meta.len())
+                                        ))
+                                        .size(11.8)
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                }
+                                ui.label(RichText::new("·").color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Last active {}",
+                                        format_relative_time(sel.updated_at)
+                                    ))
+                                    .size(11.8)
                                     .color(TEXT_SECONDARY),
-                            );
-                            if !sel.cwd.is_empty() {
-                                ui.label(RichText::new("•").color(TEXT_MUTED));
-                                ui.label(RichText::new(&sel.cwd).small().color(TEXT_SECONDARY));
-                            }
+                                );
+                            });
                         });
-                    });
                 } else {
-                    card_frame().show(ui, |ui| {
+                    panel_card().show(ui, |ui| {
                         ui.label(
-                            RichText::new(
-                                "Selecciona una sesión en la barra izquierda para empezar",
-                            )
-                            .color(TEXT_SECONDARY),
+                            RichText::new("Select a session from the sidebar to migrate or export")
+                                .color(TEXT_SECONDARY),
                         );
                     });
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // Clean Segmented Navigation Tabs
-                let tabs = vec![
-                    (WorkspaceTab::Migrate, "Migrar directo".to_string()),
-                    (WorkspaceTab::Bundles, "Exportar / Importar".to_string()),
-                    (WorkspaceTab::GitSync, "Git Sync E2E".to_string()),
-                    (WorkspaceTab::Preview, "Vista previa".to_string()),
+                // Underline Tabs (matches reference image)
+                let tabs = [
+                    (WorkspaceTab::Migrate, "Direct Migrate"),
+                    (WorkspaceTab::Bundles, "Export / Import"),
+                    (WorkspaceTab::GitSync, "Git Sync E2E"),
+                    (WorkspaceTab::Preview, "Chat Preview"),
                 ];
-                segmented_control(ui, &mut self.tab, &tabs);
+                underline_tabs(ui, &mut self.tab, &tabs);
 
-                ui.add_space(14.0);
+                ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
-                    .id_salt("workspace_main_scroll")
-                    .show(ui, |ui| match self.tab {
-                        WorkspaceTab::Migrate => self.render_migrate_tab(ui),
-                        WorkspaceTab::Bundles => self.render_bundles_tab(ui),
-                        WorkspaceTab::GitSync => self.render_git_sync_tab(ui),
-                        WorkspaceTab::Preview => self.render_preview_tab(ui),
+                    .id_salt("workspace_content_scroll")
+                    .show(ui, |ui| {
+                        match self.tab {
+                            WorkspaceTab::Migrate => self.render_migrate_tab(ui),
+                            WorkspaceTab::Bundles => self.render_bundles_tab(ui),
+                            WorkspaceTab::GitSync => self.render_git_sync_tab(ui),
+                            WorkspaceTab::Preview => self.render_preview_tab(ui),
+                        }
+                        // Leave breathing space for floating bottom toast
+                        if self.toast_visible {
+                            ui.add_space(74.0);
+                        }
                     });
             });
+
+        // 4. Floating Sonner-style Toast Overlay (centered at bottom)
+        if self.toast_visible {
+            let (copied, dismissed) = floating_toast(
+                ctx,
+                self.toast_error,
+                &self.toast_headline,
+                self.toast_detail.as_deref(),
+                self.last_resume_cmd.as_deref(),
+                self.just_copied,
+            );
+            if copied {
+                if let Some(cmd) = &self.last_resume_cmd {
+                    ctx.copy_text(cmd.clone());
+                    self.just_copied = true;
+                }
+            }
+            if dismissed {
+                self.toast_visible = false;
+            }
+        }
     }
 }
 
 impl AgentCtxApp {
-    fn render_target_cards(&mut self, ui: &mut egui::Ui) {
-        section_label(ui, "Entorno destino");
-        ui.add_space(6.0);
-        let card_w = ((ui.available_width() - 16.0) / 3.0).max(145.0);
+    fn render_destination_cards(&mut self, ui: &mut egui::Ui) {
+        section_caps(ui, "Choose Destination");
+        ui.add_space(7.0);
+        let card_w = ((ui.available_width() - 20.0) / 3.0).max(150.0);
         ui.horizontal(|ui| {
-            if target_agent_card(
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if destination_card(
                 ui,
                 AgentKind::Codex,
                 self.target_agent == AgentKind::Codex,
-                "Barra lateral + SQLite + JSONL",
+                "Local Desktop Workspace",
                 card_w,
             ) {
                 self.target_agent = AgentKind::Codex;
             }
-            if target_agent_card(
+            if destination_card(
                 ui,
                 AgentKind::ClaudeCode,
                 self.target_agent == AgentKind::ClaudeCode,
-                "JSONL + history + --resume",
+                "Claude CLI & Desktop",
                 card_w,
             ) {
                 self.target_agent = AgentKind::ClaudeCode;
             }
-            if target_agent_card(
+            if destination_card(
                 ui,
                 AgentKind::Antigravity,
                 self.target_agent == AgentKind::Antigravity,
-                "Auto-reglas / Nativo 1:1 PC",
+                "Native 1:1 / Auto-Rules",
                 card_w,
             ) {
                 self.target_agent = AgentKind::Antigravity;
@@ -890,97 +970,82 @@ impl AgentCtxApp {
         });
     }
 
-    fn render_destination_options(&mut self, ui: &mut egui::Ui) {
-        path_picker_row(
-            ui,
-            "Carpeta del proyecto destino",
-            &mut self.target_project,
-            r"C:\ruta\a\tu\proyecto",
-            PickerMode::Folder,
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Título personalizado (opcional)")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(2.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.title_override)
-                .hint_text("Por defecto: [proyecto] nombre de la conversación")
-                .desired_width(ui.available_width()),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.compact, "Compactar salidas largas (--compact)");
-            ui.add_space(12.0);
-            ui.checkbox(&mut self.force, "Sobrescribir si existe (--force)");
-        });
-    }
-
-    fn render_target_process_warning(&self, ui: &mut egui::Ui) {
+    fn render_process_warning_if_needed(&self, ui: &mut egui::Ui) {
         if self.target_agent == AgentKind::Codex && self.procs.codex {
             egui::Frame::none()
                 .fill(with_alpha(WARNING, 18))
-                .stroke(Stroke::new(1.0_f32, with_alpha(WARNING, 90)))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(WARNING, 85)))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
-                            "Codex Desktop está abierto. Ciérralo por completo antes de importar para evitar bloqueos en state_5.sqlite.",
+                            "Codex Desktop is currently running. Close it completely before migrating so state_5.sqlite updates safely.",
                         )
-                        .small()
+                        .size(11.6)
                         .color(WARNING),
                     );
                 });
-            ui.add_space(8.0);
-        }
-        if self.target_agent == AgentKind::Antigravity && self.procs.antigravity {
+            ui.add_space(10.0);
+        } else if self.target_agent == AgentKind::Antigravity
+            && self.procs.antigravity
+            && self
+                .selected_session()
+                .is_some_and(|s| s.agent == AgentKind::Antigravity)
+        {
             egui::Frame::none()
                 .fill(with_alpha(WARNING, 18))
-                .stroke(Stroke::new(1.0_f32, with_alpha(WARNING, 90)))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(WARNING, 85)))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
-                            "Antigravity está abierto. Para restauración nativa Antigravity → Antigravity ciérralo primero; para Claude/Codex → Antigravity no hace falta cerrarlo.",
+                            "Antigravity is running. Close it before Antigravity → Antigravity native restore (or enable --force in Settings).",
                         )
-                        .small()
+                        .size(11.6)
                         .color(WARNING),
                     );
                 });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
         }
     }
 
-    fn render_e2e_security_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+    fn render_e2e_password_card(&mut self, ui: &mut egui::Ui) {
+        panel_card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                section_label(ui, "Seguridad E2E");
+                e2e_lock_badge(ui, "E2E Encryption: XChaCha20-Poly1305 + Argon2id");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    status_pill(ui, "XChaCha20-Poly1305 + Argon2id", ACCENT);
+                    ui.checkbox(&mut self.encrypt_bundle, "Encrypt on export / push");
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.encrypt_bundle, "Cifrar al exportar / hacer push");
-                ui.add_space(12.0);
-                ui.label(RichText::new("Contraseña:").small().color(TEXT_SECONDARY));
-                let pw_w = (ui.available_width() - 92.0).max(150.0);
-                ui.add(
+                ui.label(
+                    RichText::new("Passphrase:")
+                        .size(12.2)
+                        .color(TEXT_SECONDARY),
+                );
+                let pw_w = (ui.available_width() - 80.0).max(160.0);
+                ui.add_sized(
+                    Vec2::new(pw_w, 32.0),
                     egui::TextEdit::singleline(&mut self.password)
                         .password(!self.show_password)
-                        .hint_text("Clave E2E del paquete")
-                        .desired_width(pw_w),
+                        .hint_text(RichText::new("Enter E2E bundle password").color(TEXT_MUTED))
+                        .margin(egui::Margin::symmetric(10.0, 7.0)),
                 );
-                let toggle_lbl = if self.show_password {
-                    "Ocultar"
-                } else {
-                    "Mostrar"
-                };
-                if ghost_button(ui, toggle_lbl).clicked() {
+                let lbl = if self.show_password { "Hide" } else { "Show" };
+                let toggle = ui.add(
+                    egui::Button::new(RichText::new(lbl).size(11.8).color(TEXT_SECONDARY))
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(64.0, 32.0)),
+                );
+                if toggle.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if toggle.clicked() {
                     self.show_password = !self.show_password;
                 }
             });
@@ -988,116 +1053,167 @@ impl AgentCtxApp {
     }
 
     fn render_migrate_tab(&mut self, ui: &mut egui::Ui) {
-        if let Some(sel) = self.selected_session() {
-            transfer_pipeline_banner(ui, sel.agent, self.target_agent);
-            ui.add_space(12.0);
-        }
+        panel_card().show(ui, |ui| {
+            let src_agent = self
+                .selected_session()
+                .map(|s| s.agent)
+                .unwrap_or(AgentKind::Antigravity);
+            dotted_pipeline_box(ui, src_agent, self.target_agent);
 
-        card_frame().show(ui, |ui| {
-            self.render_target_cards(ui);
-            ui.add_space(14.0);
-            self.render_destination_options(ui);
             ui.add_space(12.0);
-            self.render_target_process_warning(ui);
+            self.render_destination_cards(ui);
 
+            ui.add_space(11.0);
+            browse_path_row(
+                ui,
+                "Destination Folder",
+                &mut self.target_project,
+                r"C:\Users\Diego\Projects\my-workspace",
+                PickerMode::Folder,
+            );
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Session Label / Title (Optional)")
+                    .size(12.2)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            ui.add_sized(
+                Vec2::new(ui.available_width(), 34.0),
+                egui::TextEdit::singleline(&mut self.title_override)
+                    .hint_text(
+                        RichText::new("Auto: [project] conversation title").color(TEXT_MUTED),
+                    )
+                    .margin(egui::Margin::symmetric(10.0, 8.0)),
+            );
+
+            ui.add_space(12.0);
+            self.render_process_warning_if_needed(ui);
+
+            // Bottom Action Row matching reference image
             ui.horizontal(|ui| {
-                if primary_button(ui, "Migrar sesión ahora", 210.0).clicked() {
-                    self.run_migrate();
-                }
+                e2e_lock_badge(ui, "E2E Encryption: XChaCha20-Poly1305");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cyan_cta_button(ui, "Migrate Session Now  →", 196.0).clicked() {
+                        self.run_migrate();
+                    }
+                });
             });
         });
     }
 
     fn render_bundles_tab(&mut self, ui: &mut egui::Ui) {
-        self.render_e2e_security_card(ui);
-        ui.add_space(12.0);
+        self.render_e2e_password_card(ui);
+        ui.add_space(14.0);
 
-        card_frame().show(ui, |ui| {
-            section_label(ui, "Exportar sesión seleccionada a archivo");
+        panel_card().show(ui, |ui| {
+            section_caps(ui, "Export Selected Session");
             ui.add_space(8.0);
-            path_picker_row(
+            browse_path_row(
                 ui,
-                "Archivo de salida (.ctx.tar.gz)",
+                "Output Bundle (.ctx.tar.gz)",
                 &mut self.bundle_out_path,
-                r"C:\ruta\context.ctx.tar.gz",
+                r"C:\path\to\context.ctx.tar.gz",
                 PickerMode::SaveBundle,
             );
-            ui.add_space(8.0);
-            ui.checkbox(&mut self.compact, "Compactar salidas largas (--compact)");
-            ui.add_space(10.0);
-            if primary_button(ui, "Exportar paquete", 190.0).clicked() {
-                self.run_export();
-            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cyan_cta_button(ui, "Export Bundle  →", 170.0).clicked() {
+                        self.run_export();
+                    }
+                });
+            });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
-        card_frame().show(ui, |ui| {
-            section_label(ui, "Importar desde paquete (.ctx.tar.gz)");
+        panel_card().show(ui, |ui| {
+            section_caps(ui, "Import From Bundle");
             ui.add_space(8.0);
-            path_picker_row(
+            browse_path_row(
                 ui,
-                "Archivo de paquete a importar",
+                "Bundle File (.ctx.tar.gz)",
                 &mut self.bundle_in_path,
-                r"C:\ruta\mi-contexto.ctx.tar.gz",
+                r"C:\path\to\context.ctx.tar.gz",
                 PickerMode::OpenBundle,
             );
+            ui.add_space(14.0);
+            self.render_destination_cards(ui);
             ui.add_space(12.0);
-            self.render_target_cards(ui);
+            browse_path_row(
+                ui,
+                "Destination Folder",
+                &mut self.target_project,
+                r"C:\Users\Diego\Projects\my-workspace",
+                PickerMode::Folder,
+            );
             ui.add_space(12.0);
-            self.render_destination_options(ui);
-            ui.add_space(10.0);
-            self.render_target_process_warning(ui);
+            self.render_process_warning_if_needed(ui);
             ui.horizontal(|ui| {
-                if primary_button(ui, "Importar paquete", 180.0).clicked() {
-                    self.run_import_file();
-                }
-                if secondary_button(ui, "Inspeccionar sin importar").clicked() {
+                if secondary_button(ui, "Inspect Bundle").clicked() {
                     self.run_inspect_file();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cyan_cta_button(ui, "Import Bundle  →", 170.0).clicked() {
+                        self.run_import_file();
+                    }
+                });
             });
         });
     }
 
     fn render_git_sync_tab(&mut self, ui: &mut egui::Ui) {
-        self.render_e2e_security_card(ui);
-        ui.add_space(12.0);
+        self.render_e2e_password_card(ui);
+        ui.add_space(14.0);
 
-        card_frame().show(ui, |ui| {
-            section_label(ui, "Repositorio Git de sincronización");
+        panel_card().show(ui, |ui| {
+            section_caps(ui, "Git Context Repository");
             ui.add_space(8.0);
-            path_picker_row(
+            browse_path_row(
                 ui,
-                "Carpeta del repo Git local",
+                "Local Sync Git Repo",
                 &mut self.sync_repo_path,
-                r"C:\Users\TuUsuario\agentctx-sync",
+                r"C:\Users\Diego\agentctx-sync",
                 PickerMode::Folder,
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.label(
-                RichText::new("Nombre del bundle en Git")
-                    .small()
+                RichText::new("Bundle Name")
+                    .size(12.2)
                     .color(TEXT_SECONDARY),
             );
-            ui.add_space(2.0);
-            ui.add(
+            ui.add_space(4.0);
+            ui.add_sized(
+                Vec2::new(280.0, 34.0),
                 egui::TextEdit::singleline(&mut self.sync_bundle_name)
-                    .hint_text("mi-proyecto")
-                    .desired_width(280.0),
+                    .hint_text(RichText::new("my-project").color(TEXT_MUTED))
+                    .margin(egui::Margin::symmetric(10.0, 8.0)),
+            );
+
+            ui.add_space(14.0);
+            self.render_destination_cards(ui);
+            ui.add_space(12.0);
+            browse_path_row(
+                ui,
+                "Destination Folder (for Pull)",
+                &mut self.target_project,
+                r"C:\Users\Diego\Projects\my-workspace",
+                PickerMode::Folder,
             );
             ui.add_space(12.0);
-            self.render_target_cards(ui);
-            ui.add_space(10.0);
-            self.render_destination_options(ui);
-            ui.add_space(10.0);
-            self.render_target_process_warning(ui);
+            self.render_process_warning_if_needed(ui);
+
             ui.horizontal(|ui| {
-                if primary_button(ui, "Push sesión a Git", 175.0).clicked() {
-                    self.run_git_push();
-                }
-                if secondary_button(ui, "Pull e importar desde Git").clicked() {
+                if secondary_button(ui, "Pull & Import").clicked() {
                     self.run_git_pull();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cyan_cta_button(ui, "Push Session to Git  →", 190.0).clicked() {
+                        self.run_git_push();
+                    }
+                });
             });
         });
     }
@@ -1106,7 +1222,7 @@ impl AgentCtxApp {
         if let Some(err) = &self.preview_error {
             egui::Frame::none()
                 .fill(with_alpha(DANGER, 18))
-                .stroke(Stroke::new(1.0_f32, with_alpha(DANGER, 90)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(DANGER, 85)))
                 .rounding(Rounding::same(8.0))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -1116,7 +1232,7 @@ impl AgentCtxApp {
         }
         let Some(sess) = &self.preview_session else {
             ui.label(
-                RichText::new("Selecciona una sesión en la barra izquierda para leer sus turnos.")
+                RichText::new("Select a session from the sidebar to preview its messages.")
                     .color(TEXT_SECONDARY),
             );
             return;
@@ -1124,60 +1240,86 @@ impl AgentCtxApp {
 
         if !sess.artifacts.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                section_label(ui, "Artefactos");
+                section_caps(ui, "Artifacts");
                 for art in &sess.artifacts {
-                    status_pill(ui, &art.relative_path, ACCENT);
+                    egui::Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&art.relative_path)
+                                    .font(FontId::monospace(11.0))
+                                    .color(ACCENT),
+                            );
+                        });
                 }
             });
             ui.add_space(10.0);
         }
 
         for turn in &sess.turns {
-            let (role_label, role_color, bg) = match turn.role {
-                TurnRole::User => ("Usuario", ACCENT, Color32::from_rgb(20, 29, 44)),
-                TurnRole::Assistant => ("Asistente", agent_color(sess.source_agent), BG_SURFACE),
-                TurnRole::System => ("Sistema", WARNING, BG_INPUT),
+            let (role_label, role_col, bg) = match turn.role {
+                TurnRole::User => ("User", ACCENT, Color32::from_rgb(18, 28, 43)),
+                TurnRole::Assistant => ("Assistant", agent_color(sess.source_agent), BG_CARD),
+                TurnRole::System => ("System", WARNING, BG_INPUT),
             };
 
             egui::Frame::none()
                 .fill(bg)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .rounding(Rounding::same(9.0))
-                .inner_margin(egui::Margin::same(12.0))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(13.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        status_pill(ui, role_label, role_color);
+                        let (d, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(d.center(), 3.3, role_col);
+                        ui.label(
+                            RichText::new(role_label)
+                                .size(12.0)
+                                .strong()
+                                .color(role_col),
+                        );
+                        if turn.role == TurnRole::Assistant {
+                            agent_tag(ui, sess.source_agent);
+                        }
                         if let Some(ts) = turn.timestamp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
                                         RichText::new(ts.format("%H:%M:%S").to_string())
-                                            .small()
+                                            .size(11.0)
                                             .color(TEXT_MUTED),
                                     );
                                 },
                             );
                         }
                     });
+
                     if !turn.text.trim().is_empty() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(turn.text.trim()).color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(turn.text.trim())
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
                     }
+
                     if !turn.tool_summaries.is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(7.0);
                         egui::Frame::none()
                             .fill(BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .rounding(Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                            .inner_margin(egui::Margin::symmetric(9.0, 6.0))
                             .show(ui, |ui| {
                                 for t in &turn.tool_summaries {
                                     ui.label(
                                         RichText::new(format!("› {} — {}", t.tool_name, t.summary))
-                                            .font(egui::TextStyle::Monospace.resolve(ui.style()))
-                                            .size(11.5)
+                                            .font(FontId::monospace(11.2))
                                             .color(TEXT_SECONDARY),
                                     );
                                 }
