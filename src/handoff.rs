@@ -49,7 +49,9 @@ pub fn generate_handoff(
     for turn in &session.turns {
         for tool in &turn.tool_summaries {
             for f in &tool.files_touched {
-                files_touched.insert(f.clone());
+                if !is_internal_agent_path(f) {
+                    files_touched.insert(f.clone());
+                }
             }
         }
     }
@@ -95,4 +97,11 @@ pub fn generate_handoff(
     }
 
     out
+}
+
+fn is_internal_agent_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_lowercase();
+    norm.contains("/.gemini/antigravity/brain/")
+        || norm.contains("/.gemini/antigravity/builtin/")
+        || norm.contains("/.system_generated/")
 }

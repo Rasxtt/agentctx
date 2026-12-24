@@ -1,3 +1,4 @@
+use crate::crypto::{decrypt_bytes, encrypt_bytes, is_encrypted_bytes};
 use crate::handoff::generate_handoff;
 use crate::ir::{Manifest, NativeFile, ProjectConfig, UniversalSession};
 use crate::scrubber::{redact_secrets, remap_path_text};
@@ -5,8 +6,7 @@ use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use tar::{Archive, Builder, Header};
 
@@ -147,14 +147,21 @@ pub fn build_bundle(
 }
 
 pub fn write_bundle_file(bundle: &ContextBundle, out_path: &Path) -> Result<()> {
+    write_bundle_file_encrypted(bundle, out_path, None)
+}
+
+pub fn write_bundle_file_encrypted(
+    bundle: &ContextBundle,
+    out_path: &Path,
+    password: Option<&str>,
+) -> Result<()> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let file = File::create(out_path)
-        .with_context(|| format!("Could not create bundle file {}", out_path.display()))?;
-    let encoder = GzEncoder::new(file, Compression::default());
+
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut tar = Builder::new(encoder);
 
     append_bytes(
@@ -185,14 +192,41 @@ pub fn write_bundle_file(bundle: &ContextBundle, out_path: &Path) -> Result<()> 
     }
 
     let encoder = tar.into_inner()?;
-    encoder.finish()?;
+    let tar_gz_bytes = encoder.finish()?;
+
+    let final_bytes = match password {
+        Some(pass) if !pass.is_empty() => encrypt_bytes(&tar_gz_bytes, pass)?,
+        _ => tar_gz_bytes,
+    };
+
+    std::fs::write(out_path, final_bytes)
+        .with_context(|| format!("Could not write bundle file {}", out_path.display()))?;
     Ok(())
 }
 
 pub fn read_bundle_file(path: &Path) -> Result<ContextBundle> {
-    let file = File::open(path)
+    read_bundle_file_with_password(path, None)
+}
+
+pub fn read_bundle_file_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<ContextBundle> {
+    let raw = std::fs::read(path)
         .with_context(|| format!("Could not open bundle file {}", path.display()))?;
-    let decoder = GzDecoder::new(file);
+    let tar_gz_bytes = if is_encrypted_bytes(&raw) {
+        let pass = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Bundle `{}` is encrypted. Provide --password or set AGENTCTX_PASSWORD.",
+                path.display()
+            )
+        })?;
+        decrypt_bytes(&raw, pass)?
+    } else {
+        raw
+    };
+
+    let decoder = GzDecoder::new(Cursor::new(tar_gz_bytes));
     let mut archive = Archive::new(decoder);
 
     let mut manifest: Option<Manifest> = None;

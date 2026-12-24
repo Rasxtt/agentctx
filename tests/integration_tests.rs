@@ -460,3 +460,66 @@ fn test_git_push_pull_bundle() {
     let pulled = pull_bundle_from_git(&repo_dir, "my-app").unwrap();
     assert_eq!(fs::read(pulled).unwrap(), b"fake-bundle-bytes");
 }
+
+#[test]
+fn test_e2e_encrypted_bundle_and_handoff_filtering() {
+    use agentctx::bundle::{read_bundle_file_with_password, write_bundle_file_encrypted};
+    use agentctx::crypto::is_encrypted_file;
+    use agentctx::ir::{ToolSummary, UniversalSession, UniversalTurn};
+
+    let tmp = TempDir::new().unwrap();
+    let session = UniversalSession {
+        session_id: "enc-sess-1".into(),
+        title: Some("Encrypted Session".into()),
+        created_at: Some(Utc::now()),
+        updated_at: Some(Utc::now()),
+        source_agent: AgentKind::Antigravity,
+        source_cwd: r"C:\Users\Diego\proj".into(),
+        git_branch: Some("main".into()),
+        turns: vec![UniversalTurn {
+            role: TurnRole::Assistant,
+            timestamp: Some(Utc::now()),
+            text: "Updated router".into(),
+            tool_summaries: vec![ToolSummary {
+                tool_name: "read_file".into(),
+                summary: "read builtin skill".into(),
+                files_touched: vec![
+                    r"C:\Users\Diego\.gemini\antigravity\builtin\skills\guide\SKILL.md".into(),
+                    r"C:\Users\Diego\proj\src\router.rs".into(),
+                ],
+            }],
+        }],
+        artifacts: vec![],
+    };
+
+    let manifest = Manifest {
+        schema_version: "1.0".into(),
+        bundle_id: "enc-b1".into(),
+        created_at: Utc::now(),
+        source_agent: AgentKind::Antigravity,
+        source_os: "windows".into(),
+        source_project_path: r"C:\Users\Diego\proj".into(),
+        git: None,
+        compact: true,
+        redacted_secrets_count: 0,
+        session_ids: vec![],
+    };
+
+    let bundle = build_bundle(manifest, Default::default(), vec![session], true);
+    assert!(bundle.handoff.contains("router.rs"));
+    assert!(!bundle.handoff.contains("SKILL.md"));
+
+    let out = tmp.path().join("secret.ctx.tar.gz");
+    write_bundle_file_encrypted(&bundle, &out, Some("correct-horse-battery")).unwrap();
+    assert!(is_encrypted_file(&out).unwrap());
+
+    assert!(read_bundle_file_with_password(&out, None).is_err());
+    assert!(read_bundle_file_with_password(&out, Some("wrong-pass")).is_err());
+
+    let decrypted = read_bundle_file_with_password(&out, Some("correct-horse-battery")).unwrap();
+    assert_eq!(decrypted.manifest.bundle_id, "enc-b1");
+    assert_eq!(
+        decrypted.sessions[0].title.as_deref(),
+        Some("Encrypted Session")
+    );
+}

@@ -1,7 +1,10 @@
 pub mod adapters;
 pub mod bundle;
+pub mod crypto;
 pub mod git;
 pub mod handoff;
 pub mod ir;
 pub mod scrubber;
+pub mod service;
 pub mod sync;
+pub mod ui;
