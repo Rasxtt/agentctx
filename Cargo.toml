@@ -2,7 +2,13 @@
 name = "agentctx"
 version = "0.1.0"
 edition = "2021"
+authors = ["Rasxtt (https://github.com/Rasxtt)"]
 description = "Universal CLI to export, convert, and sync AI coding agent context and sessions across Antigravity, Claude Code, and Codex."
+license = "MIT"
+repository = "https://github.com/Rasxtt/agentctx"
+readme = "README.md"
+keywords = ["claude-code", "codex", "antigravity", "session", "sync"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "agentctx"
