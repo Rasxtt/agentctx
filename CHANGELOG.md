@@ -17,3 +17,7 @@ Contenido previsto para la primera versión, 0.1.0.
 - Adaptación de rutas entre equipos y sistemas operativos.
 - Variables `AGENTCTX_HOME` y `AGENTCTX_*_DIR` para cambiar las carpetas de datos.
 - Licencia MIT y documentación del proyecto.
+
+### Corregido
+
+- Compilación en Linux.
