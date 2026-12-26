@@ -1,7 +1,9 @@
-use crate::adapters::{derive_display_title, truncate_text, AgentHomes};
+use crate::adapters::{
+    copy_sqlite, derive_display_title, read_text_lossy, truncate_text, AgentHomes,
+};
 use crate::ir::{AgentKind, SessionInfo, ToolSummary, TurnRole, UniversalSession, UniversalTurn};
 use crate::scrubber::normalize_for_compare;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Datelike, Utc};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -194,7 +196,7 @@ pub fn read_session(
                     .path()
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.contains(session_id))
+                    .is_some_and(|s| s == session_id || s.ends_with(&format!("-{session_id}")))
             {
                 let explicit = state_meta
                     .get(&session.session_id)
@@ -217,7 +219,7 @@ pub fn read_session(
 }
 
 fn parse_codex_jsonl(path: &Path, compact: bool) -> Result<UniversalSession> {
-    let raw = fs::read_to_string(path)?;
+    let raw = read_text_lossy(path)?;
     let fallback_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -295,6 +297,15 @@ fn parse_codex_jsonl(path: &Path, compact: bool) -> Result<UniversalSession> {
                         };
                         if role == TurnRole::System && compact {
                             continue;
+                        }
+                        // Tools run before this message belong to the previous assistant turn.
+                        if role == TurnRole::User && !pending_tools.is_empty() {
+                            turns.push(UniversalTurn {
+                                role: TurnRole::Assistant,
+                                timestamp: ts,
+                                text: String::new(),
+                                tool_summaries: std::mem::take(&mut pending_tools),
+                            });
                         }
                         let tools = if role == TurnRole::Assistant {
                             std::mem::take(&mut pending_tools)
@@ -387,6 +398,19 @@ fn extract_codex_message_text(content: Option<&Value>) -> String {
     parts.join("\n")
 }
 
+/// Fails while Codex Desktop is running, because it would overwrite its own database.
+pub fn ensure_can_write(homes: &AgentHomes) -> Result<()> {
+    if homes.codex_dir.join("state_5.sqlite").is_file()
+        && std::env::var_os("AGENTCTX_SKIP_PROCESS_CHECK").is_none()
+        && is_codex_running()
+    {
+        anyhow::bail!(
+            "Codex Desktop está ejecutándose en segundo plano. Ciérralo por completo (revisa la bandeja del sistema o Administrador de tareas) y vuelve a ejecutar el comando para registrar la sesión en la interfaz gráfica sin riesgo."
+        );
+    }
+    Ok(())
+}
+
 /// Writes a UniversalSession into Codex's rollout `.jsonl` and registers it for Codex Desktop GUI if present.
 pub fn write_session(
     homes: &AgentHomes,
@@ -395,18 +419,10 @@ pub fn write_session(
     display_title: &str,
     handoff_note: Option<&str>,
 ) -> Result<(String, PathBuf)> {
+    ensure_can_write(homes)?;
     let state_db = homes.codex_dir.join("state_5.sqlite");
     let history_db = homes.codex_dir.join("thread_history_1.sqlite");
     let has_desktop_state = state_db.is_file();
-
-    if has_desktop_state
-        && std::env::var_os("AGENTCTX_SKIP_PROCESS_CHECK").is_none()
-        && is_codex_running()
-    {
-        anyhow::bail!(
-            "Codex Desktop está ejecutándose en segundo plano. Ciérralo por completo (revisa la bandeja del sistema o Administrador de tareas) y vuelve a ejecutar el comando para registrar la sesión en la interfaz gráfica sin riesgo."
-        );
-    }
 
     let identity = read_codex_identity(&homes.codex_dir, &state_db);
     let now = Utc::now();
@@ -536,31 +552,42 @@ pub fn write_session(
     let rollout_byte_len = raw_rollout.len() as i64;
     fs::write(&dest_path, raw_rollout)?;
 
-    append_session_index(&homes.codex_dir, &out_session_id, display_title, now)?;
+    let registered = (|| -> Result<()> {
+        if has_desktop_state {
+            register_in_state_db(
+                &state_db,
+                &out_session_id,
+                &dest_path,
+                target_cwd,
+                display_title,
+                history_mode,
+                &cli_version,
+                &identity,
+                now,
+            )?;
+        }
+        if history_db.is_file() {
+            register_in_history_db(
+                &history_db,
+                &out_session_id,
+                &rendered_messages,
+                rollout_byte_len,
+                ordinal as i64,
+                now,
+            )?;
+        }
+        append_session_index(&homes.codex_dir, &out_session_id, display_title, now)
+    })();
 
-    if has_desktop_state {
-        register_in_state_db(
-            &state_db,
-            &out_session_id,
-            &dest_path,
-            target_cwd,
-            display_title,
-            history_mode,
-            &cli_version,
-            &identity,
-            now,
-        )?;
-    }
-
-    if history_db.is_file() {
-        register_in_history_db(
-            &history_db,
-            &out_session_id,
-            &rendered_messages,
-            rollout_byte_len,
-            ordinal as i64,
-            now,
-        )?;
+    if let Err(err) = registered {
+        // Leave nothing half-imported, so a retry does not create a duplicate.
+        let _ = fs::remove_file(&dest_path);
+        if has_desktop_state {
+            if let Ok(conn) = Connection::open(&state_db) {
+                let _ = conn.execute("DELETE FROM threads WHERE id = ?1", [&out_session_id]);
+            }
+        }
+        return Err(err.context("Could not register the session in Codex. Nothing was imported"));
     }
 
     Ok((out_session_id, dest_path))
@@ -646,7 +673,7 @@ fn register_in_state_db(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let bak = state_db.with_extension("sqlite.bak");
-    fs::copy(state_db, &bak).with_context(|| format!("Failed to backup {}", state_db.display()))?;
+    copy_sqlite(state_db, &bak)?;
 
     let conn = Connection::open(state_db)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -670,9 +697,10 @@ fn register_in_state_db(
         ("title", display_title.to_string().into()),
         (
             "sandbox_policy",
-            r#"{"type":"disabled"}"#.to_string().into(),
+            // Imported text is untrusted: start read-only and let the user raise permissions.
+            r#"{"type":"read-only"}"#.to_string().into(),
         ),
-        ("approval_mode", "never".to_string().into()),
+        ("approval_mode", "on-request".to_string().into()),
         ("tokens_used", 0i64.into()),
         ("has_user_event", 1i64.into()),
         ("archived", 0i64.into()),
@@ -754,8 +782,7 @@ fn register_in_history_db(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let bak = history_db.with_extension("sqlite.bak");
-    fs::copy(history_db, &bak)
-        .with_context(|| format!("Failed to backup {}", history_db.display()))?;
+    copy_sqlite(history_db, &bak)?;
 
     let mut conn = Connection::open(history_db)?;
     conn.busy_timeout(Duration::from_secs(5))?;

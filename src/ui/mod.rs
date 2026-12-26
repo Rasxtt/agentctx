@@ -6,7 +6,7 @@ use crate::ir::{AgentKind, SessionInfo, TurnRole, UniversalSession};
 use crate::service::{
     check_running_processes, collect_sessions, create_bundle_from_local, export_bundle_to_path,
     import_bundle_into_target, inspect_bundle_path, pull_session_from_git, push_session_to_git,
-    read_session_detail, resolve_project_dir, ImportReport, RunningProcesses,
+    read_session_detail, resolve_project_dir, resolve_source_dir, ImportReport, RunningProcesses,
 };
 use anyhow::Result;
 use components::{
@@ -70,6 +70,15 @@ fn pick_work_dir(cwd: PathBuf, exe_dir: Option<&Path>, home: Option<PathBuf>) ->
         home.unwrap_or(cwd)
     } else {
         cwd
+    }
+}
+
+/// Unencrypted bundles omit Antigravity's original files, which cannot be redacted.
+fn native_files_note(agent: AgentKind, encrypted: bool) -> &'static str {
+    if agent == AgentKind::Antigravity && !encrypted {
+        "  ·  Antigravity originals left out (encrypt to include them)"
+    } else {
+        ""
     }
 }
 
@@ -356,13 +365,8 @@ impl AgentCtxApp {
         } else {
             PathBuf::from(&self.target_project)
         };
-        let proj = match resolve_project_dir(Some(proj_path), &PathBuf::from(".")) {
-            Ok(p) => p,
-            Err(e) => {
-                self.show_error("Invalid project path", Some(e.to_string()));
-                return;
-            }
-        };
+        // The project may be gone from this computer; its session can still be exported.
+        let proj = resolve_source_dir(Some(proj_path.clone()), &proj_path).unwrap_or(proj_path);
         let out = PathBuf::from(self.bundle_out_path.trim());
         let pass = if self.encrypt_bundle {
             self.active_password()
@@ -386,11 +390,12 @@ impl AgentCtxApp {
                 } else {
                     "Unencrypted"
                 };
+                let native_note = native_files_note(sel.agent, pass.is_some());
                 self.last_resume_cmd = None;
                 self.show_ok(
                     format!("Bundle exported ({enc_label})"),
                     Some(format!(
-                        "{} secret(s) redacted  ·  {}",
+                        "{} secret(s) redacted{native_note}  ·  {}",
                         b.manifest.redacted_secrets_count,
                         out.display()
                     )),
@@ -496,13 +501,8 @@ impl AgentCtxApp {
         } else {
             PathBuf::from(&self.target_project)
         };
-        let proj = match resolve_project_dir(Some(proj_path), &PathBuf::from(".")) {
-            Ok(p) => p,
-            Err(e) => {
-                self.show_error("Invalid project path", Some(e.to_string()));
-                return;
-            }
-        };
+        // The project may be gone from this computer; its session can still be exported.
+        let proj = resolve_source_dir(Some(proj_path.clone()), &proj_path).unwrap_or(proj_path);
         let repo = PathBuf::from(self.sync_repo_path.trim());
         let pass = if self.encrypt_bundle {
             self.active_password()
@@ -530,7 +530,8 @@ impl AgentCtxApp {
                 self.show_ok(
                     format!("Git push complete ({enc_txt})"),
                     Some(format!(
-                        "{redacted} secret(s) redacted  ·  {}",
+                        "{redacted} secret(s) redacted{}  ·  {}",
+                        native_files_note(sel.agent, encrypted),
                         dest.display()
                     )),
                 );
@@ -1111,7 +1112,11 @@ impl AgentCtxApp {
 
             // Bottom Action Row matching reference image
             ui.horizontal(|ui| {
-                e2e_lock_badge(ui, "E2E Encryption: XChaCha20-Poly1305");
+                ui.label(
+                    RichText::new("Stays on this computer")
+                        .size(11.6)
+                        .color(TEXT_MUTED),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if cyan_cta_button(ui, "Migrate Session Now  →", 196.0).clicked() {
                         self.run_migrate();

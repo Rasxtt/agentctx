@@ -1,4 +1,6 @@
-use crate::adapters::{clean_preview, derive_display_title, truncate_text, AgentHomes};
+use crate::adapters::{
+    clean_preview, derive_display_title, read_text_lossy, truncate_text, AgentHomes,
+};
 use crate::ir::{AgentKind, SessionInfo, ToolSummary, TurnRole, UniversalSession, UniversalTurn};
 use crate::scrubber::{encode_claude_project_slug, normalize_for_compare};
 use anyhow::{Context, Result};
@@ -39,6 +41,10 @@ pub fn list_sessions(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
+        // Subagent transcripts are not conversations the user can resume.
+        if stem.starts_with("agent-") {
+            continue;
+        }
         if let Ok(session) = parse_claude_jsonl(&stem, entry.path(), true) {
             if let Some(filter) = &target_norm {
                 if normalize_for_compare(&session.source_cwd) != *filter {
@@ -104,9 +110,10 @@ pub fn read_session(
     )
 }
 
-fn parse_claude_jsonl(fallback_id: &str, path: &Path, compact: bool) -> Result<UniversalSession> {
-    let raw = fs::read_to_string(path)?;
-    let mut session_id = fallback_id.to_string();
+fn parse_claude_jsonl(file_id: &str, path: &Path, compact: bool) -> Result<UniversalSession> {
+    let raw = read_text_lossy(path)?;
+    // The file name is the id `claude --resume` accepts. Forks keep the parent's id inside the file.
+    let session_id = file_id.to_string();
     let mut source_cwd = String::new();
     let mut git_branch = None;
     let mut created_at = None;
@@ -123,11 +130,6 @@ fn parse_claude_jsonl(fallback_id: &str, path: &Path, compact: bool) -> Result<U
             continue;
         };
 
-        if let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()) {
-            if !sid.is_empty() {
-                session_id = sid.to_string();
-            }
-        }
         if source_cwd.is_empty() {
             if let Some(cwd) = val.get("cwd").and_then(|v| v.as_str()) {
                 source_cwd = cwd.to_string();

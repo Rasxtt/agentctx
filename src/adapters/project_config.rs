@@ -1,10 +1,13 @@
+use crate::adapters::write_with_backup;
 use crate::ir::{AgentKind, McpServer, ProjectConfig, RelativeFile, RuleFile, SkillDir};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+const IMPORTED_HEADER: &str = "# Imported Project Rules (via agentctx)";
 
 /// Reads project-scoped rules, skills, and MCP configs from the given project root.
 pub fn read_project_config(project_dir: &Path, source: AgentKind) -> Result<ProjectConfig> {
@@ -21,11 +24,7 @@ pub fn read_project_config(project_dir: &Path, source: AgentKind) -> Result<Proj
         let path = project_dir.join(rel);
         if path.is_file() && seen_rules.insert(rel.to_string()) {
             if let Ok(content) = fs::read_to_string(&path) {
-                cfg.rules.push(RuleFile {
-                    name: name.to_string(),
-                    relative_source: rel.to_string(),
-                    content,
-                });
+                push_rules(&mut cfg.rules, name, rel, content);
             }
         }
     }
@@ -40,7 +39,8 @@ pub fn read_project_config(project_dir: &Path, source: AgentKind) -> Result<Proj
         let dir = project_dir.join(rel_dir);
         if dir.is_dir() {
             for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
-                if entry.file_type().is_file() {
+                // `imported-handoff.md` is a conversation summary, not a project rule.
+                if entry.file_type().is_file() && entry.file_name() != "imported-handoff.md" {
                     let rel = entry
                         .path()
                         .strip_prefix(project_dir)
@@ -50,11 +50,7 @@ pub fn read_project_config(project_dir: &Path, source: AgentKind) -> Result<Proj
                     if seen_rules.insert(rel.clone()) {
                         if let Ok(content) = fs::read_to_string(entry.path()) {
                             let name = entry.file_name().to_string_lossy().to_string();
-                            cfg.rules.push(RuleFile {
-                                name,
-                                relative_source: rel,
-                                content,
-                            });
+                            push_rules(&mut cfg.rules, &name, &rel, content);
                         }
                     }
                 }
@@ -220,7 +216,50 @@ fn parse_codex_toml_mcps(raw: &str) -> Vec<McpServer> {
         .collect()
 }
 
+/// Adds a rule file, splitting files written by a previous import back into their original rules.
+fn push_rules(rules: &mut Vec<RuleFile>, name: &str, rel: &str, content: String) {
+    let mut add = |source: &str, text: &str| {
+        let text = text.trim();
+        if !text.is_empty() && !rules.iter().any(|r| r.content.trim() == text) {
+            rules.push(RuleFile {
+                name: name.to_string(),
+                relative_source: source.to_string(),
+                content: text.to_string(),
+            });
+        }
+    };
+    match content.strip_prefix(IMPORTED_HEADER) {
+        Some(body) => {
+            for part in body.split("<!-- Source: ") {
+                match part.split_once(" -->") {
+                    Some((source, text)) => add(source, text),
+                    None => add(rel, part),
+                }
+            }
+        }
+        None => add(rel, &content),
+    }
+}
+
+/// Text of every rule file the target agent already loads from this project.
+fn existing_rules_text(project_dir: &Path, primary: &str, rules_dir: &Path) -> String {
+    let mut files: Vec<PathBuf> = vec![project_dir.join(primary)];
+    files.extend(
+        WalkDir::new(rules_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path()),
+    );
+    files
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Writes normalized rules, skills, and MCP placeholders into the target project directory.
+/// With `force`, existing files are replaced after saving a `.agentctx-bak` copy.
 pub fn write_project_config(
     project_dir: &Path,
     target: AgentKind,
@@ -229,33 +268,46 @@ pub fn write_project_config(
 ) -> Result<Vec<String>> {
     let mut written = Vec::new();
 
-    if !cfg.rules.is_empty() {
-        let combined = combine_rules(&cfg.rules);
-        let (primary_file, rules_subdir) = match target {
-            AgentKind::ClaudeCode => ("CLAUDE.md", ".claude/rules/imported-ctx.md"),
-            AgentKind::Codex => ("AGENTS.md", ".codex/rules/imported-ctx.md"),
-            AgentKind::Antigravity => ("GEMINI.md", ".agents/rules/imported-ctx.md"),
-        };
+    let (primary_file, rules_subdir, skills_root, mcp_file) = match target {
+        AgentKind::ClaudeCode => (
+            "CLAUDE.md",
+            ".claude/rules/imported-ctx.md",
+            ".claude/skills",
+            ".mcp.json",
+        ),
+        AgentKind::Codex => (
+            "AGENTS.md",
+            ".codex/rules/imported-ctx.md",
+            ".codex/skills",
+            ".codex/config.toml",
+        ),
+        AgentKind::Antigravity => (
+            "GEMINI.md",
+            ".agents/rules/imported-ctx.md",
+            ".agents/skills",
+            ".agents/mcp_config.json",
+        ),
+    };
 
+    let fallback = project_dir.join(rules_subdir);
+    let rules_dir = fallback.parent().unwrap_or(project_dir);
+    let existing = existing_rules_text(project_dir, primary_file, rules_dir).replace("\r\n", "\n");
+    let new_rules: Vec<&RuleFile> = cfg
+        .rules
+        .iter()
+        .filter(|r| !existing.contains(r.content.replace("\r\n", "\n").trim()))
+        .collect();
+    if !new_rules.is_empty() {
         let primary_path = project_dir.join(primary_file);
         if !primary_path.exists() || force {
-            fs::write(&primary_path, &combined)?;
+            write_with_backup(&primary_path, &combine_rules(&cfg.rules))?;
             written.push(primary_file.to_string());
         } else {
-            let fallback = project_dir.join(rules_subdir);
-            if let Some(parent) = fallback.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&fallback, &combined)?;
+            fs::create_dir_all(rules_dir)?;
+            write_with_backup(&fallback, &combine_rules(new_rules))?;
             written.push(rules_subdir.to_string());
         }
     }
-
-    let skills_root = match target {
-        AgentKind::ClaudeCode => ".claude/skills",
-        AgentKind::Codex => ".codex/skills",
-        AgentKind::Antigravity => ".agents/skills",
-    };
 
     for skill in &cfg.skills {
         for file in &skill.files {
@@ -267,7 +319,7 @@ pub fn write_project_config(
                 fs::create_dir_all(parent)?;
             }
             if !dest.exists() || force {
-                fs::write(&dest, &file.content)?;
+                write_with_backup(&dest, &file.content)?;
                 written.push(format!(
                     "{}/{}/{}",
                     skills_root, skill.name, file.relative_path
@@ -276,115 +328,92 @@ pub fn write_project_config(
         }
     }
 
-    if !cfg.mcp_servers.is_empty() {
-        match target {
-            AgentKind::ClaudeCode => {
-                let path = project_dir.join(".mcp.json");
-                if !path.exists() || force {
-                    let mut map = serde_json::Map::new();
-                    for srv in &cfg.mcp_servers {
-                        let mut entry = serde_json::Map::new();
-                        if let Some(cmd) = &srv.command {
-                            entry.insert("command".into(), Value::String(cmd.clone()));
-                        }
-                        if !srv.args.is_empty() {
-                            entry.insert(
-                                "args".into(),
-                                Value::Array(srv.args.iter().cloned().map(Value::String).collect()),
-                            );
-                        }
-                        if let Some(url) = &srv.url {
-                            entry.insert("url".into(), Value::String(url.clone()));
-                        }
-                        if !srv.env_keys.is_empty() {
-                            let env_obj: serde_json::Map<String, Value> = srv
-                                .env_keys
-                                .iter()
-                                .map(|k| (k.clone(), Value::String(format!("${{{k}}}"))))
-                                .collect();
-                            entry.insert("env".into(), Value::Object(env_obj));
-                        }
-                        map.insert(srv.name.clone(), Value::Object(entry));
-                    }
-                    let root = json!({ "mcpServers": map });
-                    fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-                    written.push(".mcp.json".to_string());
-                }
-            }
-            AgentKind::Codex => {
-                let path = project_dir.join(".codex/config.toml");
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if !path.exists() || force {
-                    let mut mcp_toml = toml::map::Map::new();
-                    for srv in &cfg.mcp_servers {
-                        let mut entry = toml::map::Map::new();
-                        if let Some(cmd) = &srv.command {
-                            entry.insert("command".into(), toml::Value::String(cmd.clone()));
-                        }
-                        if !srv.args.is_empty() {
-                            entry.insert(
-                                "args".into(),
-                                toml::Value::Array(
-                                    srv.args.iter().cloned().map(toml::Value::String).collect(),
-                                ),
-                            );
-                        }
-                        if let Some(url) = &srv.url {
-                            entry.insert("url".into(), toml::Value::String(url.clone()));
-                        }
-                        if !srv.env_keys.is_empty() {
-                            let mut env_tbl = toml::map::Map::new();
-                            for k in &srv.env_keys {
-                                env_tbl.insert(k.clone(), toml::Value::String(format!("${{{k}}}")));
-                            }
-                            entry.insert("env".into(), toml::Value::Table(env_tbl));
-                        }
-                        mcp_toml.insert(srv.name.clone(), toml::Value::Table(entry));
-                    }
-                    let mut root = toml::map::Map::new();
-                    root.insert("mcp_servers".into(), toml::Value::Table(mcp_toml));
-                    fs::write(&path, toml::to_string_pretty(&toml::Value::Table(root))?)?;
-                    written.push(".codex/config.toml".to_string());
-                }
-            }
-            AgentKind::Antigravity => {
-                let path = project_dir.join(".agents/mcp_config.json");
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if !path.exists() || force {
-                    let mut map = serde_json::Map::new();
-                    for srv in &cfg.mcp_servers {
-                        let mut entry = serde_json::Map::new();
-                        if let Some(cmd) = &srv.command {
-                            entry.insert("command".into(), Value::String(cmd.clone()));
-                        }
-                        if !srv.args.is_empty() {
-                            entry.insert(
-                                "args".into(),
-                                Value::Array(srv.args.iter().cloned().map(Value::String).collect()),
-                            );
-                        }
-                        if let Some(url) = &srv.url {
-                            entry.insert("url".into(), Value::String(url.clone()));
-                        }
-                        map.insert(srv.name.clone(), Value::Object(entry));
-                    }
-                    let root = json!({ "mcpServers": map });
-                    fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-                    written.push(".agents/mcp_config.json".to_string());
-                }
-            }
+    let mcp_path = project_dir.join(mcp_file);
+    if !cfg.mcp_servers.is_empty() && (!mcp_path.exists() || force) {
+        if let Some(parent) = mcp_path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let current = fs::read_to_string(&mcp_path).unwrap_or_default();
+        let content = if target == AgentKind::Codex {
+            merge_codex_toml(&current, &cfg.mcp_servers)?
+        } else {
+            // Antigravity does not expand `${VAR}` placeholders, so env is only written for Claude.
+            merge_mcp_json(&current, &cfg.mcp_servers, target == AgentKind::ClaudeCode)?
+        };
+        write_with_backup(&mcp_path, &content)?;
+        written.push(mcp_file.to_string());
     }
 
     Ok(written)
 }
 
-fn combine_rules(rules: &[RuleFile]) -> String {
-    let mut out = String::from("# Imported Project Rules (via agentctx)\n\n");
+/// Adds the servers to an existing MCP JSON file, keeping its other settings.
+fn merge_mcp_json(current: &str, servers: &[McpServer], with_env: bool) -> Result<String> {
+    let mut root = serde_json::from_str::<Value>(current)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !root["mcpServers"].is_object() {
+        root["mcpServers"] = json!({});
+    }
+    for srv in servers {
+        let mut entry = serde_json::Map::new();
+        if let Some(cmd) = &srv.command {
+            entry.insert("command".into(), json!(cmd));
+        }
+        if !srv.args.is_empty() {
+            entry.insert("args".into(), json!(srv.args));
+        }
+        if let Some(url) = &srv.url {
+            entry.insert("url".into(), json!(url));
+        }
+        if with_env && !srv.env_keys.is_empty() {
+            let env: serde_json::Map<String, Value> = srv
+                .env_keys
+                .iter()
+                .map(|k| (k.clone(), json!(format!("${{{k}}}"))))
+                .collect();
+            entry.insert("env".into(), Value::Object(env));
+        }
+        root["mcpServers"][&srv.name] = Value::Object(entry);
+    }
+    Ok(serde_json::to_string_pretty(&root)?)
+}
+
+/// Adds the servers to an existing Codex `config.toml`, keeping its other settings.
+fn merge_codex_toml(current: &str, servers: &[McpServer]) -> Result<String> {
+    let mut root = toml::from_str::<toml::Table>(current).unwrap_or_default();
+    let mut table = match root.remove("mcp_servers") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::Table::new(),
+    };
+    for srv in servers {
+        let mut entry = toml::Table::new();
+        if let Some(cmd) = &srv.command {
+            entry.insert("command".into(), cmd.clone().into());
+        }
+        if !srv.args.is_empty() {
+            entry.insert("args".into(), srv.args.clone().into());
+        }
+        if let Some(url) = &srv.url {
+            entry.insert("url".into(), url.clone().into());
+        }
+        if !srv.env_keys.is_empty() {
+            let env: toml::Table = srv
+                .env_keys
+                .iter()
+                .map(|k| (k.clone(), format!("${{{k}}}").into()))
+                .collect();
+            entry.insert("env".into(), env.into());
+        }
+        table.insert(srv.name.clone(), entry.into());
+    }
+    root.insert("mcp_servers".into(), table.into());
+    Ok(toml::to_string_pretty(&root)?)
+}
+
+fn combine_rules<'a>(rules: impl IntoIterator<Item = &'a RuleFile>) -> String {
+    let mut out = format!("{IMPORTED_HEADER}\n\n");
     for rule in rules {
         out.push_str(&format!("<!-- Source: {} -->\n", rule.relative_source));
         out.push_str(rule.content.trim());

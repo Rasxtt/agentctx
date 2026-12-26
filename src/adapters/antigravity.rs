@@ -1,8 +1,12 @@
-use crate::adapters::{clean_preview, derive_display_title, truncate_text, AgentHomes};
+use crate::adapters::{
+    clean_preview, copy_sqlite, derive_display_title, is_safe_rel_path, read_text_lossy,
+    truncate_text, AgentHomes,
+};
 use crate::ir::{
     AgentKind, NativeFile, RelativeFile, SessionInfo, ToolSummary, TurnRole, UniversalSession,
     UniversalTurn,
 };
+use crate::scrubber::is_same_project;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OpenFlags};
@@ -10,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use walkdir::WalkDir;
@@ -79,10 +83,7 @@ fn parse_first_workspace_uri(raw: &str) -> Option<String> {
     };
 
     if let Some(rest) = candidate.strip_prefix("file:///") {
-        let decoded = rest
-            .replace("%3A", ":")
-            .replace("%3a", ":")
-            .replace("%20", " ");
+        let decoded = percent_decode(rest);
         #[cfg(windows)]
         {
             return Some(decoded.replace('/', "\\"));
@@ -93,6 +94,40 @@ fn parse_first_workspace_uri(raw: &str) -> Option<String> {
         }
     }
     Some(candidate)
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_path(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 pub fn list_sessions(homes: &AgentHomes) -> Result<Vec<SessionInfo>> {
@@ -168,7 +203,11 @@ pub fn read_session(
             session.source_cwd = ws.clone();
         }
     }
-    if session.source_cwd.is_empty() {
+    // Without workspace data the folder is a guess from the first file touched, often a subfolder.
+    let known = meta.is_some_and(|m| m.workspace_path.as_ref().is_some_and(|w| !w.is_empty()));
+    if session.source_cwd.is_empty()
+        || (!known && is_same_project(&session.source_cwd, Path::new(fallback_cwd), true))
+    {
         session.source_cwd = fallback_cwd.to_string();
     }
     session.title = Some(derive_display_title(
@@ -201,7 +240,7 @@ fn parse_transcript(
     conv_dir: &Path,
     compact: bool,
 ) -> Result<UniversalSession> {
-    let raw = fs::read_to_string(transcript_path)?;
+    let raw = read_text_lossy(transcript_path)?;
     let mut turns = Vec::new();
     let mut created_at: Option<DateTime<Utc>> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
@@ -608,11 +647,12 @@ pub fn collect_native_antigravity_files(
             &summary_db,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
-            let mut stmt = conn.prepare(
+            // Other Antigravity versions may lack a column; the summary is rebuilt on import then.
+            let row_opt = conn.prepare(
                 "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, battle_id, winning_conversation_id, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, app_data_dir, raw_summary, group_id FROM conversation_summaries WHERE conversation_id = ?1",
-            )?;
-            let row_opt = stmt
-                .query_row([session_id], |r| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([session_id], |r| {
                     let row = NativeSummaryRow {
                         conversation_id: r.get(0)?,
                         title: r.get(1)?,
@@ -638,7 +678,8 @@ pub fn collect_native_antigravity_files(
                     let raw_summary: Option<Vec<u8>> = r.get(19)?;
                     Ok((row, raw_summary))
                 })
-                .ok();
+            })
+            .ok();
 
             if let Some((row, raw_summary)) = row_opt {
                 files.push(NativeFile {
@@ -658,6 +699,89 @@ pub fn collect_native_antigravity_files(
     Ok(files)
 }
 
+/// Conversation files in the bundle paired with their place on this computer.
+fn native_conversation_targets<'a>(
+    homes: &AgentHomes,
+    session_id: &str,
+    native_files: &'a [NativeFile],
+) -> Vec<(&'a NativeFile, PathBuf)> {
+    ["db", "pb"]
+        .iter()
+        .filter_map(|ext| {
+            let name = format!("{session_id}.{ext}");
+            let key = format!("antigravity/conversations/{name}");
+            let file = native_files.iter().find(|f| f.relative_path == key)?;
+            Some((file, homes.antigravity_dir.join("conversations").join(name)))
+        })
+        .collect()
+}
+
+fn is_same_conversation(path: &Path, bytes: &[u8]) -> bool {
+    let local = if path.extension().is_some_and(|e| e == "db") {
+        snapshot_sqlite_bytes(path).ok()
+    } else {
+        fs::read(path).ok()
+    };
+    local.as_deref() == Some(bytes)
+}
+
+/// Fails, before anything is written, when restoring would damage local Antigravity data.
+pub fn ensure_can_restore(
+    homes: &AgentHomes,
+    session_id: &str,
+    native_files: &[NativeFile],
+    force: bool,
+) -> Result<()> {
+    let targets = native_conversation_targets(homes, session_id, native_files);
+    if targets.is_empty() || force {
+        return Ok(());
+    }
+    if homes
+        .antigravity_dir
+        .join("conversation_summaries.db")
+        .is_file()
+        && std::env::var_os("AGENTCTX_SKIP_PROCESS_CHECK").is_none()
+        && is_antigravity_running()
+    {
+        anyhow::bail!(
+            "Antigravity está ejecutándose en este equipo. Ciérralo por completo antes de restaurar una sesión nativa de Antigravity (o usa `--force` bajo tu responsabilidad)."
+        );
+    }
+    for (file, dest) in targets {
+        if dest.exists() && !is_same_conversation(&dest, &file.bytes) {
+            anyhow::bail!(
+                "La conversación `{session_id}` ya existe en este equipo con otro contenido. Usa `--force` para reemplazarla; antes se guardará una copia en {}.",
+                homes.antigravity_dir.join("agentctx-backups").display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Replaces a file inside the Antigravity folder, keeping the previous version in `backup_dir`.
+fn replace_native_file(
+    homes: &AgentHomes,
+    dest: &Path,
+    bytes: &[u8],
+    backup_dir: &Path,
+) -> Result<()> {
+    if fs::read(dest).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    if dest.is_file() {
+        let rel = dest.strip_prefix(&homes.antigravity_dir).unwrap_or(dest);
+        let backup = backup_dir.join(rel);
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(dest, &backup).with_context(|| format!("Could not back up {}", dest.display()))?;
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, bytes).with_context(|| format!("Could not write {}", dest.display()))
+}
+
 /// Restores a native Antigravity session (DB/PB + brain + summary row) so it appears in Antigravity's sidebar.
 /// Returns `Ok(false)` if the bundle has no native Antigravity files (e.g. came from Claude/Codex).
 pub fn restore_native_antigravity_session(
@@ -668,58 +792,45 @@ pub fn restore_native_antigravity_session(
     native_files: &[NativeFile],
     force: bool,
 ) -> Result<bool> {
-    let db_key = format!("antigravity/conversations/{session_id}.db");
-    let pb_key = format!("antigravity/conversations/{session_id}.pb");
-    let has_native_conv = native_files
-        .iter()
-        .any(|f| f.relative_path == db_key || f.relative_path == pb_key);
-    if !has_native_conv {
+    let targets = native_conversation_targets(homes, session_id, native_files);
+    if targets.is_empty() {
         return Ok(false);
     }
+    ensure_can_restore(homes, session_id, native_files, force)?;
 
     let summary_db = homes.antigravity_dir.join("conversation_summaries.db");
-    if summary_db.is_file()
-        && !force
-        && std::env::var_os("AGENTCTX_SKIP_PROCESS_CHECK").is_none()
-        && is_antigravity_running()
-    {
-        anyhow::bail!(
-            "Antigravity está ejecutándose en este equipo. Ciérralo por completo antes de restaurar una sesión nativa de Antigravity (o usa `--force` bajo tu responsabilidad)."
-        );
+    let backup_dir = homes
+        .antigravity_dir
+        .join("agentctx-backups")
+        .join(Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string());
+
+    for (file, dest) in targets {
+        if dest.exists() && is_same_conversation(&dest, &file.bytes) {
+            continue;
+        }
+        replace_native_file(homes, &dest, &file.bytes, &backup_dir)?;
+        // A leftover journal belongs to the replaced database and would hide the restored content.
+        for suffix in ["-wal", "-shm"] {
+            let mut journal = dest.clone().into_os_string();
+            journal.push(suffix);
+            let journal = PathBuf::from(journal);
+            if journal.is_file() {
+                let rel = journal
+                    .strip_prefix(&homes.antigravity_dir)
+                    .unwrap_or(&journal);
+                fs::copy(&journal, backup_dir.join(rel))?;
+                fs::remove_file(&journal)?;
+            }
+        }
     }
 
     let brain_prefix = format!("antigravity/brain/{session_id}/");
+    let brain_dir = homes.antigravity_dir.join("brain").join(session_id);
     for nf in native_files {
         if let Some(rel) = nf.relative_path.strip_prefix(&brain_prefix) {
             if is_safe_rel_path(rel) {
-                let dest = homes
-                    .antigravity_dir
-                    .join("brain")
-                    .join(session_id)
-                    .join(rel);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&dest, &nf.bytes)?;
+                replace_native_file(homes, &brain_dir.join(rel), &nf.bytes, &backup_dir)?;
             }
-        } else if nf.relative_path == db_key {
-            let dest = homes
-                .antigravity_dir
-                .join("conversations")
-                .join(format!("{session_id}.db"));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dest, &nf.bytes)?;
-        } else if nf.relative_path == pb_key {
-            let dest = homes
-                .antigravity_dir
-                .join("conversations")
-                .join(format!("{session_id}.pb"));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dest, &nf.bytes)?;
         }
     }
 
@@ -739,8 +850,7 @@ pub fn restore_native_antigravity_session(
 
     if summary_db.is_file() {
         let bak = summary_db.with_extension("db.bak");
-        fs::copy(&summary_db, &bak)
-            .with_context(|| format!("Failed to backup {}", summary_db.display()))?;
+        copy_sqlite(&summary_db, &bak)?;
     } else if let Some(parent) = summary_db.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -854,16 +964,8 @@ pub fn restore_native_antigravity_session(
 }
 
 fn snapshot_sqlite_bytes(db_path: &Path) -> Result<Vec<u8>> {
-    let src_conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
     let tmp = tempfile::NamedTempFile::new()?;
-    {
-        let mut dst_conn = Connection::open(tmp.path())?;
-        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
-        backup.run_to_completion(100, Duration::from_millis(10), None)?;
-    }
+    copy_sqlite(db_path, tmp.path())?;
     Ok(fs::read(tmp.path())?)
 }
 
@@ -871,22 +973,14 @@ fn format_workspace_uri_json(dir: &Path) -> String {
     let raw = dir.to_string_lossy().replace('\\', "/");
     let uri = if cfg!(windows) && raw.len() >= 2 && raw.as_bytes()[1] == b':' {
         let drive = raw.chars().next().unwrap().to_ascii_lowercase();
-        let rest = &raw[2..];
+        let rest = percent_encode_path(&raw[2..]);
         format!("file:///{drive}%3A{rest}")
     } else if raw.starts_with('/') {
-        format!("file://{raw}")
+        format!("file://{}", percent_encode_path(&raw))
     } else {
-        format!("file:///{raw}")
+        format!("file:///{}", percent_encode_path(&raw))
     };
-    let encoded_spaces = uri.replace(' ', "%20");
-    serde_json::to_string(&vec![encoded_spaces]).unwrap_or_else(|_| "[]".to_string())
-}
-
-fn is_safe_rel_path(rel: &str) -> bool {
-    !rel.is_empty()
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+    serde_json::to_string(&vec![uri]).unwrap_or_else(|_| "[]".to_string())
 }
 
 fn is_antigravity_running() -> bool {

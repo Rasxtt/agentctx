@@ -3,12 +3,14 @@ use agentctx::crypto::is_encrypted_file;
 use agentctx::ir::AgentKind;
 use agentctx::service::{
     collect_sessions, create_bundle_from_local, export_bundle_to_path, import_bundle_into_target,
-    inspect_bundle_path, pull_session_from_git, push_session_to_git, resolve_project_dir,
-    ImportReport,
+    inspect_bundle_path, latest_session_id, push_session_to_git, resolve_project_dir,
+    resolve_source_dir, ImportReport,
 };
+use agentctx::sync::pull_bundle_from_git;
 use agentctx::ui::run_gui;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -50,7 +52,7 @@ enum Commands {
         /// Encrypt the output bundle with XChaCha20-Poly1305 + Argon2id
         #[arg(long)]
         encrypt: bool,
-        /// Password for E2E encryption (or set AGENTCTX_PASSWORD)
+        /// Password for E2E encryption. Setting AGENTCTX_PASSWORD also encrypts
         #[arg(long)]
         password: Option<String>,
     },
@@ -112,7 +114,7 @@ enum Commands {
         /// Encrypt the pushed bundle with XChaCha20-Poly1305 + Argon2id
         #[arg(long)]
         encrypt: bool,
-        /// Password for E2E encryption (or set AGENTCTX_PASSWORD)
+        /// Password for E2E encryption. Setting AGENTCTX_PASSWORD also encrypts
         #[arg(long)]
         password: Option<String>,
     },
@@ -154,8 +156,8 @@ fn main() -> Result<()> {
                 println!("No sessions found.");
                 return Ok(());
             }
-            println!(
-                "{:<13} {:<38} {:<6} {:<20} TITLE",
+            let mut table = format!(
+                "{:<13} {:<38} {:<6} {:<20} TITLE\n",
                 "AGENT", "SESSION_ID", "TURNS", "UPDATED"
             );
             for s in sessions {
@@ -163,14 +165,19 @@ fn main() -> Result<()> {
                     .updated_at
                     .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_else(|| "-".into());
-                println!(
-                    "{:<13} {:<38} {:<6} {:<20} {}",
+                table.push_str(&format!(
+                    "{:<13} {:<38} {:<6} {:<20} {}\n",
                     s.agent.to_string(),
                     s.session_id,
                     s.turn_count,
                     ts,
                     s.title
-                );
+                ));
+            }
+            // Readers such as `head` may close the pipe early; that is not an error.
+            match std::io::stdout().write_all(table.as_bytes()) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+                _ => {}
             }
         }
         Commands::Export {
@@ -183,7 +190,7 @@ fn main() -> Result<()> {
             encrypt,
             password,
         } => {
-            let proj = resolve_project_dir(project, &cwd)?;
+            let proj = resolve_source_dir(project, &cwd)?;
             let pass = resolve_encrypt_password(encrypt, password)?;
             let bundle = export_bundle_to_path(
                 &homes,
@@ -207,6 +214,9 @@ fn main() -> Result<()> {
                 bundle.manifest.redacted_secrets_count,
                 out.display()
             );
+            if !no_redact {
+                print_native_notice(from, pass.is_some());
+            }
         }
         Commands::Inspect { bundle, password } => {
             let pass = resolve_decrypt_password_for_file(&bundle, password)?;
@@ -282,6 +292,14 @@ fn main() -> Result<()> {
             force,
         } => {
             let proj = resolve_project_dir(project, &cwd)?;
+            // `--project` is the destination. Without --session, look there and then in this folder.
+            let session = match session {
+                Some(id) => Some(id),
+                None => match latest_session_id(&homes, from, &proj)? {
+                    Some(id) => Some(id),
+                    None => latest_session_id(&homes, from, &cwd)?,
+                },
+            };
             let mut b =
                 create_bundle_from_local(&homes, from, session.as_deref(), &proj, compact, true)?;
             let report = import_bundle_into_target(
@@ -305,7 +323,7 @@ fn main() -> Result<()> {
             encrypt,
             password,
         } => {
-            let proj = resolve_project_dir(project, &cwd)?;
+            let proj = resolve_source_dir(project, &cwd)?;
             let pass = resolve_encrypt_password(encrypt, password)?;
             let (committed, redacted, encrypted) = push_session_to_git(
                 &homes,
@@ -322,6 +340,7 @@ fn main() -> Result<()> {
                 "Pushed bundle `{name}` [{enc_label}] ({redacted} secret(s) redacted) -> {}",
                 committed.display()
             );
+            print_native_notice(from, encrypted);
         }
         Commands::Pull {
             to,
@@ -333,16 +352,17 @@ fn main() -> Result<()> {
             password,
         } => {
             let proj = resolve_project_dir(project, &cwd)?;
-            let pass = password.or_else(env_password);
-            let report = pull_session_from_git(
+            let bundle = pull_bundle_from_git(&repo, &name)?;
+            let pass = resolve_decrypt_password_for_file(&bundle, password)?;
+            let mut rep = inspect_bundle_path(&bundle, pass.as_deref())?;
+            let report = import_bundle_into_target(
                 &homes,
+                &mut rep.bundle,
                 to,
-                &repo,
-                &name,
                 &proj,
                 title.as_deref(),
                 force,
-                pass.as_deref(),
+                true,
             )?;
             print_import_report(&report);
         }
@@ -361,10 +381,10 @@ fn resolve_encrypt_password(encrypt: bool, password: Option<String>) -> Result<O
     if let Some(p) = password.filter(|s| !s.is_empty()) {
         return Ok(Some(p));
     }
+    if let Some(p) = env_password() {
+        return Ok(Some(p));
+    }
     if encrypt {
-        if let Some(p) = env_password() {
-            return Ok(Some(p));
-        }
         let entered = rpassword::prompt_password("Encryption password: ")?;
         if entered.is_empty() {
             anyhow::bail!("Encryption password cannot be empty");
@@ -393,6 +413,17 @@ fn resolve_decrypt_password_for_file(
         return Ok(Some(entered));
     }
     Ok(None)
+}
+
+fn print_native_notice(from: AgentKind, encrypted: bool) {
+    if from != AgentKind::Antigravity {
+        return;
+    }
+    if encrypted {
+        eprintln!("Note: Antigravity's original files are included unredacted inside the encrypted bundle.");
+    } else {
+        eprintln!("Note: Antigravity's original files were left out because they cannot be redacted. Use --encrypt to include them and restore the native session elsewhere.");
+    }
 }
 
 fn print_import_report(report: &ImportReport) {

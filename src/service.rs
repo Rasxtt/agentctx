@@ -1,12 +1,13 @@
 use crate::adapters::project_config::{read_project_config, write_project_config};
 use crate::adapters::{antigravity, claude, codex, format_target_title, AgentHomes};
 use crate::bundle::{
-    build_bundle, read_bundle_file_with_password, remap_bundle_paths, write_bundle_file_encrypted,
-    ContextBundle,
+    build_bundle, read_bundle_file_with_password, remap_bundle_paths, validate_bundle_paths,
+    write_bundle_file_encrypted, ContextBundle,
 };
 use crate::crypto::is_encrypted_file;
 use crate::git::inspect_git_state;
 use crate::ir::{AgentKind, Manifest, SessionInfo, UniversalSession};
+use crate::scrubber::is_same_project;
 use crate::sync::{pull_bundle_from_git, push_bundle_to_git};
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -81,12 +82,23 @@ pub fn resolve_project_dir(project: Option<PathBuf>, cwd: &Path) -> Result<PathB
     if !dir.exists() {
         std::fs::create_dir_all(&dir)?;
     }
+    Ok(canonical_dir(dir))
+}
+
+/// Like [`resolve_project_dir`] for a folder that is only read: a missing one is an error.
+pub fn resolve_source_dir(project: Option<PathBuf>, cwd: &Path) -> Result<PathBuf> {
+    let dir = project.unwrap_or_else(|| cwd.to_path_buf());
+    if !dir.is_dir() {
+        anyhow::bail!("Project folder not found: {}", dir.display());
+    }
+    Ok(canonical_dir(dir))
+}
+
+fn canonical_dir(dir: PathBuf) -> PathBuf {
     let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-    let raw = canon.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(stripped))
-    } else {
-        Ok(canon)
+    match canon.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => canon,
     }
 }
 
@@ -98,13 +110,17 @@ pub fn collect_sessions(
     let mut all = Vec::new();
     match from {
         Some(AgentKind::Antigravity) => all.extend(antigravity::list_sessions(homes)?),
-        Some(AgentKind::ClaudeCode) => all.extend(claude::list_sessions(homes, project)?),
-        Some(AgentKind::Codex) => all.extend(codex::list_sessions(homes, project)?),
+        Some(AgentKind::ClaudeCode) => all.extend(claude::list_sessions(homes, None)?),
+        Some(AgentKind::Codex) => all.extend(codex::list_sessions(homes, None)?),
         None => {
             all.extend(antigravity::list_sessions(homes)?);
-            all.extend(claude::list_sessions(homes, project)?);
-            all.extend(codex::list_sessions(homes, project)?);
+            all.extend(claude::list_sessions(homes, None)?);
+            all.extend(codex::list_sessions(homes, None)?);
         }
+    }
+    if let Some(project) = project {
+        // Antigravity sessions may only know a subfolder of their project.
+        all.retain(|s| is_same_project(&s.cwd, project, s.agent == AgentKind::Antigravity));
     }
     all.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     Ok(all)
@@ -125,6 +141,16 @@ pub fn read_session_detail(
     }
 }
 
+/// Most recent session of `from` recorded in `project_dir`.
+pub fn latest_session_id(
+    homes: &AgentHomes,
+    from: AgentKind,
+    project_dir: &Path,
+) -> Result<Option<String>> {
+    let sessions = collect_sessions(homes, Some(from), Some(project_dir))?;
+    Ok(sessions.into_iter().next().map(|s| s.session_id))
+}
+
 pub fn create_bundle_from_local(
     homes: &AgentHomes,
     from: AgentKind,
@@ -135,25 +161,27 @@ pub fn create_bundle_from_local(
 ) -> Result<ContextBundle> {
     let chosen_id = match session_id {
         Some(id) => id.to_string(),
-        None => {
-            let list = collect_sessions(homes, Some(from), Some(project_dir))?;
-            let fallback = if list.is_empty() {
-                collect_sessions(homes, Some(from), None)?
-            } else {
-                list
-            };
-            fallback
-                .first()
-                .map(|s| s.session_id.clone())
-                .with_context(|| format!("No sessions found for {from}"))?
-        }
+        None => latest_session_id(homes, from, project_dir)?.with_context(|| {
+            format!(
+                "No {from} sessions found for {}. Run the command from the project folder, or pick one from `agentctx list` with --session <ID>.",
+                project_dir.display()
+            )
+        })?,
     };
 
     let proj_str = project_dir.to_string_lossy().to_string();
     let session = read_session_detail(homes, from, &chosen_id, project_dir, compact)?;
 
-    let config = read_project_config(project_dir, from)?;
-    let git = inspect_git_state(project_dir);
+    // `project_dir` can be the destination of a migration: read settings where the session lived.
+    let session_dir = Path::new(&session.source_cwd);
+    let config_dir =
+        if session_dir.is_dir() && !is_same_project(&session.source_cwd, project_dir, true) {
+            session_dir
+        } else {
+            project_dir
+        };
+    let config = read_project_config(config_dir, from)?;
+    let git = inspect_git_state(config_dir);
     let manifest = Manifest {
         schema_version: "1.0".to_string(),
         bundle_id: Uuid::new_v4().to_string(),
@@ -183,6 +211,14 @@ pub fn create_bundle_from_local(
     Ok(bundle)
 }
 
+/// Drops the app's raw files from a bundle that leaves this computer unencrypted. They hold the
+/// whole conversation in formats that cannot be redacted.
+fn drop_unprotected_native_files(bundle: &mut ContextBundle, redact: bool, password: Option<&str>) {
+    if redact && !password.is_some_and(|p| !p.is_empty()) {
+        bundle.native_files.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn export_bundle_to_path(
     homes: &AgentHomes,
@@ -194,7 +230,9 @@ pub fn export_bundle_to_path(
     redact: bool,
     password: Option<&str>,
 ) -> Result<ContextBundle> {
-    let bundle = create_bundle_from_local(homes, from, session_id, project_dir, compact, redact)?;
+    let mut bundle =
+        create_bundle_from_local(homes, from, session_id, project_dir, compact, redact)?;
+    drop_unprotected_native_files(&mut bundle, redact, password);
     write_bundle_file_encrypted(&bundle, out_path, password)?;
     Ok(bundle)
 }
@@ -215,6 +253,23 @@ pub fn import_bundle_into_target(
     force: bool,
     include_handoff: bool,
 ) -> Result<ImportReport> {
+    // Check everything that can refuse the import before writing the first file.
+    validate_bundle_paths(bundle)?;
+    match to {
+        AgentKind::Codex => codex::ensure_can_write(homes)?,
+        AgentKind::Antigravity => {
+            for session in &bundle.sessions {
+                antigravity::ensure_can_restore(
+                    homes,
+                    &session.session_id,
+                    &bundle.native_files,
+                    force,
+                )?;
+            }
+        }
+        AgentKind::ClaudeCode => {}
+    }
+
     let target_cwd = target_project_dir.to_string_lossy().to_string();
     remap_bundle_paths(bundle, &target_cwd);
 
@@ -301,11 +356,15 @@ pub fn import_bundle_into_target(
                     &bundle.native_files,
                     force,
                 )?;
-                let files = antigravity::write_context_into_project(
-                    target_project_dir,
-                    session,
-                    &bundle.handoff,
-                )?;
+                let files = if include_handoff || !restored_native {
+                    antigravity::write_context_into_project(
+                        target_project_dir,
+                        session,
+                        &bundle.handoff,
+                    )?
+                } else {
+                    Vec::new()
+                };
                 let notes = if restored_native {
                     vec![
                         format!(
@@ -334,10 +393,14 @@ pub fn import_bundle_into_target(
                     agent: to,
                     session_id: session.session_id.clone(),
                     display_title,
-                    primary_path: target_project_dir
-                        .join(".agents")
-                        .join("rules")
-                        .join("imported-handoff.md"),
+                    primary_path: if files.is_empty() {
+                        homes.antigravity_dir.join("conversations")
+                    } else {
+                        target_project_dir
+                            .join(".agents")
+                            .join("rules")
+                            .join("imported-handoff.md")
+                    },
                     resume_command: None,
                     restored_native,
                     notes,
@@ -364,7 +427,8 @@ pub fn push_session_to_git(
     compact: bool,
     password: Option<&str>,
 ) -> Result<(PathBuf, usize, bool)> {
-    let b = create_bundle_from_local(homes, from, session_id, project_dir, compact, true)?;
+    let mut b = create_bundle_from_local(homes, from, session_id, project_dir, compact, true)?;
+    drop_unprotected_native_files(&mut b, true, password);
     let tmp = tempfile::NamedTempFile::new()?;
     write_bundle_file_encrypted(&b, tmp.path(), password)?;
     let committed = push_bundle_to_git(tmp.path(), repo_dir, name)?;
