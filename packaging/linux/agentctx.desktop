@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AgentCTX
+Comment=Move AI coding sessions between Antigravity, Claude Code and Codex
+Comment[es]=Mueve sesiones de chat entre Antigravity, Claude Code y Codex
+Exec=agentctx-gui
+Icon=agentctx
+Terminal=false
+Categories=Development;
