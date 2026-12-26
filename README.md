@@ -13,7 +13,7 @@
 - **Empaqueta el contexto** en un archivo portable `.ctx.tar.gz` que puedes guardar o mover a otro equipo.
 - **Sincroniza por Git** usando un repositorio tuyo, sin servidores intermedios.
 - **Cifra los paquetes** con contraseña, si lo pides (XChaCha20-Poly1305 y Argon2id).
-- **Oculta claves y tokens conocidos** en el texto de las conversaciones y las reglas. Tiene [límites que conviene conocer](#seguridad).
+- **Oculta claves, tokens y contraseñas** en formatos conocidos antes de crear el paquete. Tiene [límites que conviene conocer](#seguridad).
 - **Adapta las rutas** del proyecto cuando cambian de un equipo o sistema operativo a otro.
 
 ## Compatibilidad
@@ -22,7 +22,7 @@
 | --- | --- |
 | Claude Code | Una sesión nueva que se abre con `claude --resume <id>` |
 | Codex | Una sesión nueva que se abre con `codex resume <id>` y, si usas Codex Desktop, aparece en su lista |
-| Antigravity, desde Antigravity | La conversación original restaurada en la barra lateral |
+| Antigravity, desde Antigravity | La conversación original restaurada en la barra lateral, si el paquete está cifrado |
 | Antigravity, desde Claude Code o Codex | Un resumen y los últimos turnos, que se cargan solos al abrir un chat nuevo en el proyecto |
 
 Al convertir entre agentes se conservan los mensajes y un resumen de cada herramienta usada, no el resultado completo de las herramientas.
@@ -101,18 +101,18 @@ agentctx import contexto.ctx.tar.gz --to codex --project ~/dev/mi-app
 agentctx push --from claude --repo ~/ctx-sync --name mi-app --encrypt
 
 # En el equipo de destino, con ~/ctx-sync ya clonado
-agentctx pull --to claude --repo ~/ctx-sync --name mi-app --project ~/dev/mi-app --password "tu contraseña"
+agentctx pull --to claude --repo ~/ctx-sync --name mi-app --project ~/dev/mi-app
 ```
 
-`pull` no pregunta la contraseña: pásala con `--password` o con la variable `AGENTCTX_PASSWORD`. Todas las opciones están en la [referencia de comandos](docs/comandos.md).
+Los dos comandos piden la contraseña. Para no escribirla cada vez, define la variable `AGENTCTX_PASSWORD`. Todas las opciones están en la [referencia de comandos](docs/comandos.md).
 
 ## Seguridad
 
 Las conversaciones con agentes suelen contener código privado y credenciales. Ten en cuenta que:
 
-- **El cifrado es opcional.** Sin `--encrypt` o `--password`, el paquete se guarda en claro.
-- **La ocultación de secretos no es completa.** Reconoce los formatos de clave más comunes, pero no revisa los archivos nativos de Antigravity ni los argumentos y URL de los servidores MCP. Un paquete exportado desde Antigravity puede contener claves aunque el programa indique que las ha ocultado.
-- **Importa solo paquetes de confianza.** Un paquete manipulado puede escribir archivos fuera de la carpeta del proyecto.
+- **El cifrado es opcional.** Sin `--encrypt`, `--password` o `AGENTCTX_PASSWORD`, el paquete se guarda en claro.
+- **La ocultación de secretos no es completa.** Solo reconoce [formatos conocidos](docs/formato.md#secretos-que-se-ocultan). Además, los paquetes cifrados de Antigravity incluyen los archivos originales sin limpiar: quien tenga la contraseña verá todo.
+- **Importa solo paquetes de confianza.** agentctx rechaza los que intentan escribir fuera del proyecto, pero un paquete puede traer reglas, skills o comandos MCP que tu agente ejecutaría después.
 
 Cifra siempre lo que salga de tu equipo. Los detalles y la forma de avisar de un fallo están en la [política de seguridad](SECURITY.md).
 

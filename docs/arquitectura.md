@@ -60,7 +60,10 @@ Al importar, las reglas se unen en el archivo principal del destino. Los valores
 
 Antes de modificar los índices SQLite de Codex o Antigravity, agentctx guarda una copia `.bak` a su lado. Cada operación reemplaza la copia anterior.
 
-Hay una excepción: al restaurar una conversación de Antigravity que ya existe en el equipo, sus archivos se sobrescriben sin copia.
+Lo que se reemplaza con `--force` también conserva una copia:
+
+- La configuración del proyecto, en `<archivo>.agentctx-bak`, con un número al final si ya hay otra.
+- Las conversaciones de Antigravity, en `agentctx-backups/<fecha>/` dentro de su carpeta de datos.
 
 ## Añadir un agente
 

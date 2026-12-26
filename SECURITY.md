@@ -13,15 +13,16 @@ Indica la versión, el sistema operativo, los pasos para reproducirlo y el impac
 ## Qué protege agentctx
 
 - El cifrado opcional protege el contenido de un paquete frente a quien no tenga la contraseña, y detecta modificaciones. Su resistencia depende de la contraseña: usa una larga y única.
+- Al importar, se rechaza antes de escribir nada cualquier paquete con nombres o rutas que salgan de las carpetas previstas.
+- Las sesiones importadas en Codex Desktop empiezan en solo lectura y pidiendo aprobación.
 - La ocultación de secretos reduce el riesgo de compartir una clave por descuido. No sustituye al cifrado.
 - La herramienta trabaja en local. Solo usa la red al ejecutar `git push` o `git pull` en el repositorio que indiques.
 
 ## Limitaciones conocidas
 
-- **Secretos en paquetes de Antigravity.** Los archivos de `native/` se copian sin revisar. Una clave escrita en el chat sigue ahí aunque el programa indique que se ha ocultado.
-- **Secretos en servidores MCP.** Los argumentos y las URL se guardan sin revisar. Los valores de las variables de entorno no se guardan.
-- **Formatos no reconocidos.** Solo se detectan los tipos de clave de [esta lista](docs/formato.md#secretos-que-se-ocultan).
-- **Paquetes manipulados.** Al importar no se validan todas las rutas internas, por lo que un paquete malicioso puede escribir fuera de la carpeta del proyecto. También puede incluir reglas, skills o comandos MCP que tu agente ejecutaría después.
+- **Formatos no reconocidos.** Solo se ocultan los secretos de [esta lista](docs/formato.md#secretos-que-se-ocultan).
+- **Archivos originales de Antigravity.** No se pueden limpiar, así que solo se incluyen en paquetes cifrados o al usar `--no-redact`. Quien tenga la contraseña verá las claves que hubiera en la conversación.
+- **Contenido de los paquetes.** Un paquete puede incluir reglas, skills o comandos MCP que tu agente ejecutaría después. Revísalos antes de abrir el proyecto.
 - **Contraseña en la línea de comandos.** `--password` puede quedar en el historial y ser visible para otros procesos.
 
 ## Recomendaciones
