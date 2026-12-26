@@ -108,6 +108,8 @@ Cifra siempre lo que salga de tu equipo. Los detalles y la forma de avisar de un
 
 Los avisos de errores y las propuestas son bienvenidos. Empieza por la [guía de contribución](CONTRIBUTING.md).
 
-## Licencia
+## Autor y licencia
+
+Creado por [Rasxtt](https://github.com/Rasxtt).
 
 agentctx se distribuye bajo la [licencia MIT](LICENSE): puedes usarlo, modificarlo y redistribuirlo, también con fines comerciales, si conservas el aviso de copyright.
