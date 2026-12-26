@@ -1,57 +1,113 @@
 # agentctx
 
-CLI universal y app de escritorio nativa en Rust (`egui`/`eframe`) para exportar, convertir, cifrar E2E, remapear y sincronizar sesiones de chat y configuraciones de proyectos entre **Antigravity**, **Claude Code** y **OpenAI Codex**.
+[![CI](https://github.com/Rasxtt/agentctx/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Rasxtt/agentctx/actions/workflows/ci.yml)
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-## Capacidades
+**Continúa en un agente de IA la conversación que empezaste en otro.** agentctx lee las sesiones locales de Antigravity, Claude Code y OpenAI Codex, y las lleva a otro agente o a otro equipo junto con las reglas, las skills y los servidores MCP del proyecto. Se usa desde la terminal o desde una aplicación de escritorio, y está escrito en Rust.
 
-- **Interfaz visual nativa (`agentctx ui` / `agentctx-gui`):**
-  - Explorador de sesiones unificado (`Antigravity`, `Claude Code`, `Codex`) con filtro y búsqueda.
-  - Migración directa en 1 clic con detección en vivo de apps abiertas (`Codex Desktop` / `Antigravity`).
-  - Vista previa limpia del historial de chat antes de migrar.
-  - Exportación/importación y `push`/`pull` Git con **cifrado E2E (XChaCha20-Poly1305 + Argon2id)**.
-- **Lectura (`export` / `list`):**
-  - **Antigravity:** `brain/<id>/.system_generated/logs/transcript.jsonl`, `conversation_summaries.db`, `conversations/<id>.db`/`.pb`, `GEMINI.md`, `.agents/rules/`, `.agents/skills/`, `mcp_config.json`.
-  - **Claude Code:** `~/.claude/projects/<slug>/<id>.jsonl`, `CLAUDE.md`, `.claude/rules/`, `.claude/skills/`, `.mcp.json`.
-  - **Codex:** `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `state_5.sqlite`, `session_index.jsonl`, `AGENTS.md`, `.codex/skills/`, `.codex/config.toml`.
-- **Escritura nativa / portable (`import` / `migrate`):**
-  - **Hacia Claude Code:** genera `.jsonl` + `custom-title`, `sessions-index.json` y `~/.claude/history.jsonl` listo para `claude --resume <id>`.
-  - **Hacia Codex:** genera `rollout-*.jsonl` y registra el hilo en `state_5.sqlite`, `thread_history_1.sqlite` y `session_index.jsonl` (aparece directo en Codex Desktop y `codex resume <id>`).
-  - **Hacia Antigravity:**
-    - *Antigravity → Antigravity:* restaura sesión nativa (`conversations/`, `brain/`, `conversation_summaries.db`).
-    - *Claude / Codex → Antigravity:* genera `.agents/rules/imported-handoff.md` con resumen + últimos turnos reales para cargar contexto automático sin gastar turnos leyendo archivos.
-- **Seguridad y portabilidad:**
-  - *Secret Scrubber* automático para redactar API keys y tokens antes de empaquetar.
-  - Cifrado E2E opcional (`--encrypt` / `--password` o `AGENTCTX_PASSWORD`).
-  - Remapeo de rutas entre PCs y sistemas operativos.
+![Ventana de agentctx con la lista de sesiones a la izquierda y la migración de Antigravity a Codex a la derecha](docs/assets/interfaz.png)
 
-## Instalación local
+## Qué hace
+
+- **Migra sesiones** entre los tres agentes con un solo comando o un clic.
+- **Empaqueta el contexto** en un archivo portable `.ctx.tar.gz` que puedes guardar o mover a otro equipo.
+- **Sincroniza por Git** usando un repositorio tuyo, sin servidores intermedios.
+- **Cifra los paquetes** con contraseña, si lo pides (XChaCha20-Poly1305 y Argon2id).
+- **Oculta claves y tokens conocidos** en el texto de las conversaciones y las reglas. Tiene [límites que conviene conocer](#seguridad).
+- **Adapta las rutas** del proyecto cuando cambian de un equipo o sistema operativo a otro.
+
+## Compatibilidad
+
+| Destino | Qué obtienes al importar |
+| --- | --- |
+| Claude Code | Una sesión nueva que se abre con `claude --resume <id>` |
+| Codex | Una sesión nueva que se abre con `codex resume <id>` y, si usas Codex Desktop, aparece en su lista |
+| Antigravity, desde Antigravity | La conversación original restaurada en la barra lateral |
+| Antigravity, desde Claude Code o Codex | Un resumen y los últimos turnos, que se cargan solos al abrir un chat nuevo en el proyecto |
+
+Al convertir entre agentes se conservan los mensajes y un resumen de cada herramienta usada, no el resultado completo de las herramientas.
+
+agentctx depende de los formatos internos de cada agente, que no son públicos y pueden cambiar con cualquier actualización. Es un proyecto independiente, sin relación con Google, Anthropic ni OpenAI.
+
+## Instalación
+
+### Desde el código fuente
+
+Necesitas [Rust](https://rustup.rs) estable, versión 1.89 o posterior, y un compilador de C (Visual Studio Build Tools en Windows, Xcode Command Line Tools en macOS o `build-essential` en Debian y Ubuntu). Para sincronizar hace falta también [Git](https://git-scm.com).
 
 ```bash
-cargo install --path .
+git clone https://github.com/Rasxtt/agentctx.git
+cd agentctx
+cargo install --path . --locked
 ```
 
-Instala tanto `agentctx` (CLI + `agentctx ui`) como `agentctx-gui` (ventana de escritorio directa sin terminal).
+Se instalan dos programas: `agentctx`, para la terminal, y `agentctx-gui`, que abre la ventana directamente.
 
-## Ejemplos de uso (CLI)
+## Primeros pasos
+
+Para usar la ventana:
 
 ```bash
-# Abrir interfaz gráfica de escritorio
 agentctx ui
+```
 
-# Listar sesiones locales detectadas
+Para usar la terminal, sitúate en la carpeta de tu proyecto:
+
+```bash
+# Ver las sesiones que hay en este equipo
 agentctx list
 
-# Exportar cifrado E2E
-agentctx export --from antigravity --compact --encrypt --out mi-contexto.ctx.tar.gz
-
-# Inspeccionar e importar un paquete cifrado
-agentctx inspect mi-contexto.ctx.tar.gz
-agentctx import mi-contexto.ctx.tar.gz --to codex --project C:\dev\mi-proyecto
-
-# Migrar en un solo paso en la misma PC
-agentctx migrate --from antigravity --to codex --compact
-
-# Flujo tipo Git cifrado E2E entre PCs
-agentctx push --from antigravity --repo ~/ctx-sync-repo --name mi-app --compact --encrypt
-agentctx pull --to antigravity --repo ~/ctx-sync-repo --name mi-app --project ~/dev/mi-app
+# Pasar la sesión más reciente de Claude Code a Codex
+agentctx migrate --from claude --to codex
 ```
+
+> [!IMPORTANT]
+> Cierra Codex Desktop o Antigravity antes de importar sesiones en ellos. agentctx escribe en sus bases de datos locales y se detiene si detecta que están abiertos.
+
+### Llevar una sesión a otro equipo
+
+```bash
+# En el equipo de origen (pide una contraseña)
+agentctx export --from claude --encrypt --out contexto.ctx.tar.gz
+
+# En el equipo de destino
+agentctx inspect contexto.ctx.tar.gz
+agentctx import contexto.ctx.tar.gz --to codex --project ~/dev/mi-app
+```
+
+### Sincronizar con un repositorio Git
+
+```bash
+# En el equipo de origen
+agentctx push --from claude --repo ~/ctx-sync --name mi-app --encrypt
+
+# En el equipo de destino, con ~/ctx-sync ya clonado
+agentctx pull --to claude --repo ~/ctx-sync --name mi-app --project ~/dev/mi-app --password "tu contraseña"
+```
+
+`pull` no pregunta la contraseña: pásala con `--password` o con la variable `AGENTCTX_PASSWORD`. Todas las opciones están en la [referencia de comandos](docs/comandos.md).
+
+## Seguridad
+
+Las conversaciones con agentes suelen contener código privado y credenciales. Ten en cuenta que:
+
+- **El cifrado es opcional.** Sin `--encrypt` o `--password`, el paquete se guarda en claro.
+- **La ocultación de secretos no es completa.** Reconoce los formatos de clave más comunes, pero no revisa los archivos nativos de Antigravity ni los argumentos y URL de los servidores MCP. Un paquete exportado desde Antigravity puede contener claves aunque el programa indique que las ha ocultado.
+- **Importa solo paquetes de confianza.** Un paquete manipulado puede escribir archivos fuera de la carpeta del proyecto.
+
+Cifra siempre lo que salga de tu equipo. Los detalles y la forma de avisar de un fallo están en la [política de seguridad](SECURITY.md).
+
+## Documentación
+
+- [Referencia de comandos](docs/comandos.md): opciones, variables de entorno y atajos de la ventana.
+- [Especificación del formato](docs/formato.md): contenido de un `.ctx.tar.gz` y su cifrado.
+- [Arquitectura](docs/arquitectura.md): cómo está organizado el código y qué archivos lee y escribe.
+- [Historial de cambios](CHANGELOG.md)
+
+## Contribuir
+
+Los avisos de errores y las propuestas son bienvenidos. Empieza por la [guía de contribución](CONTRIBUTING.md).
+
+## Licencia
+
+agentctx se distribuye bajo la [licencia MIT](LICENSE): puedes usarlo, modificarlo y redistribuirlo, también con fines comerciales, si conservas el aviso de copyright.
