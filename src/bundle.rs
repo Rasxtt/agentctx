@@ -1,7 +1,10 @@
+use crate::adapters::is_safe_rel_path;
 use crate::crypto::{decrypt_bytes, encrypt_bytes, is_encrypted_bytes};
 use crate::handoff::generate_handoff;
 use crate::ir::{Manifest, NativeFile, ProjectConfig, UniversalSession};
-use crate::scrubber::{redact_secrets, remap_path_text};
+use crate::scrubber::{
+    redact_args, redact_in_place, remap_path_text, remap_paths_text, strip_url_credentials,
+};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -23,41 +26,83 @@ pub struct ContextBundle {
 pub fn scrub_bundle(bundle: &mut ContextBundle) -> usize {
     let mut count = 0usize;
 
-    for rule in &mut bundle.config.rules {
-        let (clean, n) = redact_secrets(&rule.content);
-        rule.content = clean;
-        count += n;
+    if let Some(remote) = bundle.manifest.git.as_mut().and_then(|g| g.remote.as_mut()) {
+        let clean = strip_url_credentials(remote);
+        if clean != *remote {
+            *remote = clean;
+            count += 1;
+        }
+        count += redact_in_place(remote);
     }
-    for skill in &mut bundle.config.skills {
-        for file in &mut skill.files {
-            let (clean, n) = redact_secrets(&file.content);
-            file.content = clean;
-            count += n;
+    for rule in &mut bundle.config.rules {
+        count += redact_in_place(&mut rule.content);
+    }
+    for file in bundle.config.skills.iter_mut().flat_map(|s| &mut s.files) {
+        count += redact_in_place(&mut file.content);
+    }
+    for server in &mut bundle.config.mcp_servers {
+        count += redact_args(&mut server.args);
+        for text in server.command.iter_mut().chain(&mut server.url) {
+            count += redact_in_place(text);
         }
     }
     for session in &mut bundle.sessions {
+        if let Some(title) = &mut session.title {
+            count += redact_in_place(title);
+        }
         for turn in &mut session.turns {
-            let (clean, n) = redact_secrets(&turn.text);
-            turn.text = clean;
-            count += n;
+            count += redact_in_place(&mut turn.text);
             for tool in &mut turn.tool_summaries {
-                let (clean_sum, n2) = redact_secrets(&tool.summary);
-                tool.summary = clean_sum;
-                count += n2;
+                count += redact_in_place(&mut tool.summary);
+                for file in &mut tool.files_touched {
+                    count += redact_in_place(file);
+                }
             }
         }
         for art in &mut session.artifacts {
-            let (clean, n) = redact_secrets(&art.content);
-            art.content = clean;
-            count += n;
+            count += redact_in_place(&mut art.content);
         }
     }
-
-    let (clean_handoff, n_h) = redact_secrets(&bundle.handoff);
-    bundle.handoff = clean_handoff;
-    count += n_h;
+    count += redact_in_place(&mut bundle.handoff);
     bundle.manifest.redacted_secrets_count = count;
     count
+}
+
+/// Rejects bundles whose names would write outside the folders chosen for the import.
+pub fn validate_bundle_paths(bundle: &ContextBundle) -> Result<()> {
+    let is_name = |name: &str| is_safe_rel_path(name) && !name.contains(['/', '\\']);
+    let check = |ok: bool, what: &str, value: &str| {
+        if ok {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "Unsafe {what} in bundle: `{value}`. Nothing was imported."
+            ))
+        }
+    };
+    for skill in &bundle.config.skills {
+        check(is_name(&skill.name), "skill name", &skill.name)?;
+        for file in &skill.files {
+            let path = &file.relative_path;
+            check(is_safe_rel_path(path), "skill file path", path)?;
+        }
+    }
+    for session in &bundle.sessions {
+        check(
+            is_name(&session.session_id),
+            "session id",
+            &session.session_id,
+        )?;
+        for art in &session.artifacts {
+            let path = &art.relative_path;
+            check(is_safe_rel_path(path), "artifact path", path)?;
+        }
+    }
+    for file in &bundle.native_files {
+        let path = &file.relative_path;
+        check(is_safe_rel_path(path), "native file path", path)?;
+    }
+    Ok(())
 }
 
 /// Remaps source project paths inside sessions, rules, and handoff text to `target_root`.
@@ -77,18 +122,19 @@ pub fn remap_bundle_paths(bundle: &mut ContextBundle, target_root: &str) {
             session.source_cwd.clone()
         };
         session.source_cwd = target_root.to_string();
+        let roots = [session_from.as_str(), from.as_str()];
+        let remap = |text: &str| remap_paths_text(text, &roots, target_root);
         for turn in &mut session.turns {
-            turn.text = remap_path_text(&turn.text, &session_from, target_root);
-            turn.text = remap_path_text(&turn.text, &from, target_root);
+            turn.text = remap(&turn.text);
             for tool in &mut turn.tool_summaries {
-                tool.summary = remap_path_text(&tool.summary, &session_from, target_root);
+                tool.summary = remap(&tool.summary);
                 for f in &mut tool.files_touched {
-                    *f = remap_path_text(f, &session_from, target_root);
+                    *f = remap(f);
                 }
             }
         }
         for art in &mut session.artifacts {
-            art.content = remap_path_text(&art.content, &session_from, target_root);
+            art.content = remap(&art.content);
         }
     }
     bundle.handoff = remap_handoff_preserving_origin(&bundle.handoff, &from, target_root);
@@ -266,6 +312,12 @@ pub fn read_bundle_file_with_password(
 
     let manifest =
         manifest.ok_or_else(|| anyhow::anyhow!("Invalid bundle: missing manifest.json"))?;
+    if manifest.schema_version.split('.').next() != Some("1") {
+        anyhow::bail!(
+            "Unsupported bundle format version `{}`. Update agentctx to open it.",
+            manifest.schema_version
+        );
+    }
     let config = config.unwrap_or_default();
 
     Ok(ContextBundle {

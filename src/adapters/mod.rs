@@ -4,8 +4,10 @@ pub mod codex;
 pub mod project_config;
 
 use crate::ir::UniversalSession;
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// Base directories used to locate local agent state. Overridable for testing.
 #[derive(Debug, Clone)]
@@ -41,6 +43,56 @@ fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Whether `rel` stays inside the folder it is joined to, on every operating system.
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !(cfg!(windows) && rel.contains(':'))
+        && rel.split(['/', '\\']).all(|part| part != "..")
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Reads a text file, replacing invalid UTF-8 so one bad byte does not hide a whole session.
+pub(crate) fn read_text_lossy(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Copies a SQLite database, including changes still held in its `-wal` file.
+pub(crate) fn copy_sqlite(src: &Path, dest: &Path) -> Result<()> {
+    let src_conn = Connection::open_with_flags(
+        src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut dst_conn = Connection::open(dest)?;
+    let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+    backup
+        .run_to_completion(100, Duration::from_millis(10), None)
+        .with_context(|| format!("Failed to copy {}", src.display()))
+}
+
+/// Writes a file, first copying any different existing content to `<name>.agentctx-bak[-N]`.
+pub(crate) fn write_with_backup(path: &Path, content: &str) -> Result<()> {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == content.as_bytes() {
+            return Ok(());
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let backup = (0..)
+            .map(|n| match n {
+                0 => path.with_file_name(format!("{name}.agentctx-bak")),
+                n => path.with_file_name(format!("{name}.agentctx-bak-{n}")),
+            })
+            .find(|p| !p.exists())
+            .context("No free backup name")?;
+        std::fs::write(&backup, existing)
+            .with_context(|| format!("Could not back up {}", path.display()))?;
+    }
+    std::fs::write(path, content).with_context(|| format!("Could not write {}", path.display()))
 }
 
 pub fn clean_preview(text: &str, max_chars: usize) -> String {
