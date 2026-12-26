@@ -1,0 +1,129 @@
+name: Installers
+
+# Builds and tests the installers. A `v*` tag also puts them in a draft GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "assets/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: read
+        name: Read version and check it against the tag
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # Link the C runtime statically so users do not need the Visual C++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Build installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" packaging\windows\agentctx.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test install, upgrade and uninstall
+        run: ./packaging/windows/test-installer.ps1 -Version $env:VERSION
+      - uses: actions/upload-artifact@v5
+        with:
+          name: installer-windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: packaging/macos/build-dmg.sh "$VERSION"
+      - name: Test the app inside the disk image
+        run: |
+          hdiutil attach dist/AgentCTX-macos-universal.dmg -mountpoint /tmp/agentctx -nobrowse
+          cp -R /tmp/agentctx/AgentCTX.app /Applications/
+          hdiutil detach /tmp/agentctx
+          codesign --verify --deep --strict /Applications/AgentCTX.app
+          plutil -lint /Applications/AgentCTX.app/Contents/Info.plist
+          lipo /Applications/AgentCTX.app/Contents/MacOS/agentctx-gui -verify_arch arm64 x86_64
+          test "$(/Applications/AgentCTX.app/Contents/MacOS/agentctx --version)" = "agentctx $VERSION"
+          open /Applications/AgentCTX.app
+          sleep 8
+          pgrep -x agentctx-gui
+      - uses: actions/upload-artifact@v5
+        with:
+          name: installer-macos
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: packaging/linux/build-deb.sh "$VERSION"
+      - name: Test install, launch and removal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/agentctx-linux-amd64.deb xvfb
+          test "$(agentctx --version)" = "agentctx $VERSION"
+          status=0
+          timeout 10 xvfb-run -a agentctx-gui || status=$?
+          test "$status" = 124 # still running when the time ran out
+          sudo apt-get remove -y agentctx
+          test ! -e /usr/bin/agentctx
+      - uses: actions/upload-artifact@v5
+        with:
+          name: installer-linux
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: installer-*
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum -- * > SHA256SUMS.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "AgentCTX $GITHUB_REF_NAME" --generate-notes

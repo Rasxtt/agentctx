@@ -18,7 +18,7 @@ use components::{
 use eframe::egui::{
     self, Color32, CursorIcon, FontId, Key, RichText, Rounding, Sense, Stroke, Vec2,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use theme::{
     agent_color, configure_modern_theme, format_bytes_human, format_relative_time, with_alpha,
     ACCENT, BG_BASE, BG_CARD, BG_INPUT, BG_SIDEBAR, BG_SURFACE, BORDER_DIVIDER, BORDER_SUBTLE,
@@ -38,7 +38,10 @@ pub fn run_gui() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 770.0])
             .with_min_inner_size([940.0, 620.0])
-            .with_title("agentctx — Universal AI Agent Context Bridge"),
+            .with_title("agentctx — Universal AI Agent Context Bridge")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../../assets/icon.png"
+            ))?),
         ..Default::default()
     };
 
@@ -51,6 +54,23 @@ pub fn run_gui() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI: {e}"))
+}
+
+/// Starting folder for the project and bundle paths. Desktop launchers can start the app in `/`
+/// (macOS Finder) or in the install folder, neither of which is a usable project directory.
+fn initial_work_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe = std::env::current_exe().ok();
+    pick_work_dir(cwd, exe.as_deref().and_then(Path::parent), dirs::home_dir())
+}
+
+fn pick_work_dir(cwd: PathBuf, exe_dir: Option<&Path>, home: Option<PathBuf>) -> PathBuf {
+    let is_root = cwd.has_root() && cwd.parent().is_none();
+    if is_root || exe_dir == Some(cwd.as_path()) {
+        home.unwrap_or(cwd)
+    } else {
+        cwd
+    }
 }
 
 struct AgentCtxApp {
@@ -96,9 +116,7 @@ struct AgentCtxApp {
 impl AgentCtxApp {
     fn new() -> Self {
         let homes = AgentHomes::from_system();
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| ".".to_string());
+        let cwd = initial_work_dir().to_string_lossy().to_string();
 
         let mut app = Self {
             homes,
@@ -1328,5 +1346,24 @@ impl AgentCtxApp {
                 });
             ui.add_space(8.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_dir_falls_back_to_home_only_for_launcher_dirs() {
+        let base = std::env::temp_dir();
+        let root = base.ancestors().last().unwrap().to_path_buf();
+        let home = base.join("home");
+        let install = base.join("install");
+        let project = base.join("project");
+
+        let pick = |cwd: &Path| pick_work_dir(cwd.into(), Some(&install), Some(home.clone()));
+        assert_eq!(pick(&root), home);
+        assert_eq!(pick(&install), home);
+        assert_eq!(pick(&project), project);
     }
 }
