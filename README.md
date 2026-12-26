@@ -31,9 +31,28 @@ agentctx depende de los formatos internos de cada agente, que no son públicos y
 
 ## Instalación
 
+### Con instalador
+
+Descarga el archivo de tu sistema desde la [última versión](https://github.com/Rasxtt/agentctx/releases/latest). Si todavía no hay ninguna publicada, usa el [código fuente](#desde-el-código-fuente).
+
+| Sistema | Archivo | Cómo se instala |
+| --- | --- | --- |
+| Windows 10 y 11 (x64) | `AgentCTX-Setup-x64.exe` | Doble clic. No pide permisos de administrador |
+| macOS 11 o posterior (Intel y Apple Silicon) | `AgentCTX-macos-universal.dmg` | Abre el archivo y arrastra AgentCTX a Aplicaciones |
+| Ubuntu 22.04 o posterior, y Debian 12 o posterior (x64) | `agentctx-linux-amd64.deb` | `sudo apt install ./agentctx-linux-amd64.deb` |
+
+Los instaladores no llevan firma digital, así que el sistema mostrará un aviso la primera vez:
+
+- **Windows:** pulsa **Más información** y después **Ejecutar de todas formas**.
+- **macOS:** ve a **Ajustes del Sistema → Privacidad y seguridad** y pulsa **Abrir igualmente**.
+
+En Windows y Linux, el comando `agentctx` queda disponible al abrir una terminal nueva. En macOS está en `/Applications/AgentCTX.app/Contents/MacOS/agentctx`.
+
+Para sincronizar con un repositorio necesitas tener [Git](https://git-scm.com) instalado.
+
 ### Desde el código fuente
 
-Necesitas [Rust](https://rustup.rs) estable, versión 1.89 o posterior, y un compilador de C (Visual Studio Build Tools en Windows, Xcode Command Line Tools en macOS o `build-essential` en Debian y Ubuntu). Para sincronizar hace falta también [Git](https://git-scm.com).
+Necesitas [Rust](https://rustup.rs) estable, versión 1.89 o posterior, y un compilador de C (Visual Studio Build Tools en Windows, Xcode Command Line Tools en macOS o `build-essential` en Debian y Ubuntu).
 
 ```bash
 git clone https://github.com/Rasxtt/agentctx.git

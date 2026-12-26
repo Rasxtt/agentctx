@@ -10,6 +10,7 @@ Contenido previsto para la primera versión, 0.1.0.
 
 - Exportación, importación y migración de sesiones entre Antigravity, Claude Code y Codex.
 - Aplicación de escritorio, con `agentctx ui` o `agentctx-gui`.
+- Instaladores para Windows, macOS, Debian y Ubuntu.
 - Restauración nativa de conversaciones de Antigravity entre equipos.
 - Sincronización de paquetes por Git con `push` y `pull`.
 - Cifrado opcional con XChaCha20-Poly1305 y Argon2id.
