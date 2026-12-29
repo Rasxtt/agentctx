@@ -114,4 +114,5 @@ Incorpora los cambios del remoto `origin`, si existe, e importa el paquete. Si e
 | `AGENTCTX_ANTIGRAVITY_DIR` | Carpeta de datos de Antigravity. Por defecto, `~/.gemini/antigravity` |
 | `AGENTCTX_CLAUDE_DIR` | Carpeta de datos de Claude Code. Por defecto, `~/.claude` |
 | `AGENTCTX_CODEX_DIR` | Carpeta de datos de Codex. Por defecto, `~/.codex` |
+| `AGENTCTX_NO_UPDATE_CHECK` | Si está definida, la ventana no busca versiones nuevas al abrirse |
 | `AGENTCTX_SKIP_PROCESS_CHECK` | Si está definida, no comprueba si las aplicaciones están abiertas. Pensada para pruebas |

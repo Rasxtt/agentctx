@@ -49,10 +49,17 @@ Name: "{autodesktop}\AgentCTX"; Filename: "{app}\agentctx-gui.exe"; WorkingDir: 
 
 [Run]
 Filename: "{app}\agentctx-gui.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,AgentCTX}"; Flags: nowait postinstall skipifsilent
+; The app updates itself by running this installer silently with /RELAUNCH=1.
+Filename: "{app}\agentctx-gui.exe"; WorkingDir: "{%USERPROFILE}"; Flags: nowait; Check: RelaunchRequested
 
 [Code]
 const
   EnvKey = 'Environment';
+
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
 
 { Position of Dir as a whole entry in Path, ignoring case; 0 when absent. }
 function PathEntryPos(const Path, Dir: string): Integer;

@@ -23,3 +23,5 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Test the connection used to find updates
+        run: cargo test --lib reaches_github_securely -- --ignored

@@ -1,5 +1,6 @@
 pub mod components;
 pub mod theme;
+mod updates;
 
 use crate::adapters::AgentHomes;
 use crate::ir::{AgentKind, SessionInfo, TurnRole, UniversalSession};
@@ -50,7 +51,9 @@ pub fn run_gui() -> Result<()> {
         options,
         Box::new(|cc| {
             configure_modern_theme(&cc.egui_ctx);
-            Ok(Box::new(AgentCtxApp::new()))
+            let mut app = AgentCtxApp::new();
+            app.updates.check_in_background(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI: {e}"))
@@ -120,6 +123,8 @@ struct AgentCtxApp {
     last_resume_cmd: Option<String>,
     just_copied: bool,
     id_copied: bool,
+
+    updates: updates::Updates,
 }
 
 impl AgentCtxApp {
@@ -163,6 +168,7 @@ impl AgentCtxApp {
             last_resume_cmd: None,
             just_copied: false,
             id_copied: false,
+            updates: updates::Updates::default(),
         };
         app.refresh_sessions();
         app
@@ -647,7 +653,11 @@ impl eframe::App for AgentCtxApp {
                         .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("v0.1").size(10.8).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .size(10.8)
+                                    .color(TEXT_MUTED),
+                            );
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -694,6 +704,8 @@ impl eframe::App for AgentCtxApp {
                         });
                 }
             });
+
+        self.updates.show_banner(ctx);
 
         // 2. Left Sidebar (Flush list with 1px horizontal dividers)
         egui::SidePanel::left("sessions_sidebar")
