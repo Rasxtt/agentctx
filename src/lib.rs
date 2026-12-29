@@ -8,3 +8,4 @@ pub mod scrubber;
 pub mod service;
 pub mod sync;
 pub mod ui;
+pub mod update;

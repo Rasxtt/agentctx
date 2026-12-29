@@ -35,6 +35,21 @@ Assert ((Get-RawPath) -eq "$before;$app") 'PATH gained the install folder'
 Invoke-Checked $setup
 Assert ((Get-RawPath) -eq "$before;$app") 'reinstalling does not duplicate the PATH entry'
 
+Assert (-not (Get-Process agentctx-gui -ErrorAction SilentlyContinue)) 'a plain silent install does not open the app'
+
+# Same arguments as src/update.rs. Do not use -Wait: it would also wait for the relaunched app.
+Remove-Item "$app\agentctx-gui.exe"
+$p = Start-Process $setup -ArgumentList '/SILENT', '/NORESTART', '/CLOSEAPPLICATIONS', '/RELAUNCH=1' -PassThru
+$null = $p.Handle # keeps ExitCode readable
+Assert ($p.WaitForExit(120000)) 'self-update finishes without asking anything'
+Assert ($p.ExitCode -eq 0) 'self-update exits with 0'
+Assert (Test-Path "$app\agentctx-gui.exe") 'self-update replaces the program'
+Assert ((Get-RawPath) -eq "$before;$app") 'self-update keeps the PATH choice'
+for ($i = 0; $i -lt 20 -and -not (Get-Process agentctx-gui -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+Assert (Get-Process agentctx-gui -ErrorAction SilentlyContinue) 'self-update opens the app again'
+Get-Process agentctx-gui | Stop-Process -Force
+Start-Sleep 2
+
 Invoke-Checked "$app\unins000.exe"
 # The uninstaller finishes from a temporary copy of itself.
 for ($i = 0; $i -lt 30 -and (Test-Path $app); $i++) { Start-Sleep 1 }

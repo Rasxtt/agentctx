@@ -30,6 +30,7 @@ flowchart LR
 | `src/scrubber.rs` | Ocultación de secretos y cambio de rutas |
 | `src/handoff.rs` | Resumen de la sesión para el agente de destino |
 | `src/sync.rs`, `src/git.rs` | Sincronización por Git y estado del repositorio |
+| `src/update.rs` | Búsqueda, comprobación e instalación de versiones nuevas |
 | `tests/` | Pruebas de integración |
 
 La terminal y la ventana no contienen lógica propia de migración: ambas llaman a `service.rs`.
@@ -64,6 +65,18 @@ Lo que se reemplaza con `--force` también conserva una copia:
 
 - La configuración del proyecto, en `<archivo>.agentctx-bak`, con un número al final si ya hay otra.
 - Las conversaciones de Antigravity, en `agentctx-backups/<fecha>/` dentro de su carpeta de datos.
+
+## Actualizaciones
+
+La ventana consulta la última versión publicada en GitHub; los borradores y las versiones preliminares se ignoran. El archivo de cada sistema se busca por su nombre, así que los nombres que generan los scripts de `packaging/` no deben cambiar.
+
+| Sistema | Cómo se instala |
+| --- | --- |
+| Windows | Ejecuta el instalador en modo silencioso, que reemplaza los archivos y vuelve a abrir la aplicación |
+| macOS | Sustituye `AgentCTX.app` por la de la imagen de disco y conserva la anterior si algo falla |
+| Debian y Ubuntu | Instala el paquete con `apt-get`, con permisos pedidos mediante `pkexec` |
+
+Para ensayarlo, las compilaciones de depuración aceptan en `AGENTCTX_TEST_UPDATE_API` la dirección de un servidor local que responda como la API de GitHub.
 
 ## Añadir un agente
 

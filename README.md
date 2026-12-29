@@ -48,6 +48,12 @@ Los instaladores no llevan firma digital, así que el sistema mostrará un aviso
 
 En Windows y Linux, el comando `agentctx` queda disponible al abrir una terminal nueva. En macOS está en `/Applications/AgentCTX.app/Contents/MacOS/agentctx`.
 
+#### Actualizar
+
+Al abrir la ventana, agentctx comprueba si hay una versión nueva y, si la hay, muestra un aviso. Pulsa **Update now**: la descarga, la instala y vuelve a abrirse sola, con tus sesiones y opciones intactas. En Linux, el sistema puede pedirte la contraseña.
+
+Si lo compilaste desde el código fuente, el aviso te lleva a la página de descarga. Para desactivar la comprobación, define la variable `AGENTCTX_NO_UPDATE_CHECK`.
+
 Para sincronizar con un repositorio necesitas tener [Git](https://git-scm.com) instalado.
 
 ### Desde el código fuente
